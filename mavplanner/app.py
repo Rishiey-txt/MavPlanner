@@ -9,7 +9,7 @@ from datetime import datetime
 from pathlib import Path
 from math import isfinite
 
-from PyQt5.QtCore import QObject, QTimer, pyqtSignal
+from PyQt5.QtCore import QEvent, QObject, QTimer, pyqtSignal
 from PyQt5.QtGui import QKeySequence
 from PyQt5.QtWidgets import (
     QAbstractItemView, QApplication, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QFormLayout,
@@ -28,6 +28,40 @@ class Bridge(QObject):
     telemetry = pyqtSignal(dict)
     result = pyqtSignal(str)
     verify = pyqtSignal(object, int)
+
+
+class PasteableDoubleSpinBox(QDoubleSpinBox):
+    """Numeric input that reliably accepts clipboard text on Ubuntu/Qt."""
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.lineEdit().installEventFilter(self)
+
+    def eventFilter(self, watched, event):
+        if watched is self.lineEdit() and event.type() == QEvent.KeyPress and event.matches(QKeySequence.Paste):
+            text = QApplication.clipboard().text().strip().replace(',', '.')
+            try:
+                self.setValue(float(text))
+                return True
+            except ValueError:
+                return False
+        return super().eventFilter(watched, event)
+
+
+class PasteableSpinBox(QSpinBox):
+    """Integer input that reliably accepts clipboard text on Ubuntu/Qt."""
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.lineEdit().installEventFilter(self)
+
+    def eventFilter(self, watched, event):
+        if watched is self.lineEdit() and event.type() == QEvent.KeyPress and event.matches(QKeySequence.Paste):
+            text = QApplication.clipboard().text().strip()
+            try:
+                self.setValue(int(float(text.replace(',', '.'))))
+                return True
+            except ValueError:
+                return False
+        return super().eventFilter(watched, event)
 
 
 class Window(QMainWindow):
@@ -212,7 +246,7 @@ class Window(QMainWindow):
         ''')
 
     def spin(self, value, minimum, maximum):
-        control = QDoubleSpinBox()
+        control = PasteableDoubleSpinBox()
         control.setRange(minimum, maximum)
         control.setValue(value)
         control.setDecimals(1)
@@ -263,10 +297,10 @@ class Window(QMainWindow):
         choice.addItems(['Attach to MAVROS', 'Physical Drone', 'Start Simulator'])
         namespace = QLineEdit('mavros')
         device = QLineEdit('/dev/ttyACM0')
-        baud = QSpinBox()
+        baud = PasteableSpinBox()
         baud.setRange(9600, 921600)
         baud.setValue(57600)
-        system = QSpinBox()
+        system = PasteableSpinBox()
         system.setRange(1, 255)
         system.setValue(1)
         form.addRow('Connection', choice)
@@ -274,26 +308,26 @@ class Window(QMainWindow):
         form.addRow('Serial device', device)
         form.addRow('Baud rate', baud)
         form.addRow('System ID', system)
-        latitude = QDoubleSpinBox()
+        latitude = PasteableDoubleSpinBox()
         latitude.setRange(-85, 85)
         latitude.setDecimals(6)
         latitude.setValue(13.05)
-        longitude = QDoubleSpinBox()
+        longitude = PasteableDoubleSpinBox()
         longitude.setRange(-180, 180)
         longitude.setDecimals(6)
         longitude.setValue(80.25)
-        altitude = QDoubleSpinBox()
+        altitude = PasteableDoubleSpinBox()
         altitude.setRange(-100, 10000)
         altitude.setDecimals(1)
         altitude.setValue(0)
-        heading = QDoubleSpinBox()
+        heading = PasteableDoubleSpinBox()
         heading.setRange(-360, 360)
         heading.setDecimals(1)
         heading.setValue(0)
         form.addRow('SITL home latitude', latitude)
         form.addRow('SITL home longitude', longitude)
-        form.addRow('SITL home altitude (m)', altitude)
-        form.addRow('SITL home heading (°)', heading)
+        form.addRow('SITL home altitude AMSL (m)', altitude)
+        form.addRow('SITL home heading (° from north)', heading)
 
         sitl_fields = (latitude, longitude, altitude, heading)
         def show_sitl_fields(index):
