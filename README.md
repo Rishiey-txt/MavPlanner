@@ -50,7 +50,7 @@ The **Connect** dialog can attach to an existing MAVROS instance, start a physic
 MAVPLANNER_ARDUPILOT_DIR=/path/to/ardupilot ./mavplanner/launch_desktop.sh
 ```
 
-When **ArduPilot SITL** is selected, MavPlanner opens MAVProxy's console and map (no Gazebo) and forwards MAVProxy output to MAVROS on UDP port `14551`. Set `MAVPLANNER_SITL_MAVROS_PORT` if that port is already in use.
+When **ArduPilot SITL** is selected, the connection dialog asks for the simulated home latitude, longitude, altitude, and heading. MavPlanner then opens MAVProxy's console and map (no Gazebo), and forwards MAVProxy output to MAVROS on UDP port `14551`. Set `MAVPLANNER_SITL_MAVROS_PORT` if that port is already in use.
 
 To use a different terrain overlay location:
 

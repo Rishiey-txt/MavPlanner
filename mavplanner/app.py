@@ -280,8 +280,29 @@ class Window(QMainWindow):
         longitude.setRange(-180, 180)
         longitude.setDecimals(6)
         longitude.setValue(80.25)
-        form.addRow('Simulator latitude', latitude)
-        form.addRow('Simulator longitude', longitude)
+        altitude = QDoubleSpinBox()
+        altitude.setRange(-100, 10000)
+        altitude.setDecimals(1)
+        altitude.setValue(0)
+        heading = QDoubleSpinBox()
+        heading.setRange(-360, 360)
+        heading.setDecimals(1)
+        heading.setValue(0)
+        form.addRow('SITL home latitude', latitude)
+        form.addRow('SITL home longitude', longitude)
+        form.addRow('SITL home altitude (m)', altitude)
+        form.addRow('SITL home heading (°)', heading)
+
+        sitl_fields = (latitude, longitude, altitude, heading)
+        def show_sitl_fields(index):
+            visible = index == 2
+            for field in sitl_fields:
+                field.setVisible(visible)
+                label = form.labelForField(field)
+                if label:
+                    label.setVisible(visible)
+        choice.currentIndexChanged.connect(show_sitl_fields)
+        show_sitl_fields(choice.currentIndex())
         accept = QPushButton('Connect')
         accept.clicked.connect(dialog.accept)
         form.addRow(accept)
@@ -320,7 +341,8 @@ class Window(QMainWindow):
                                '-v', 'ArduCopter', '-f', 'quad', '-I', '1', '--no-rebuild',
                                '--map', '--console', '--out=udp:127.0.0.1:' + mavros_port,
                                '--use-dir', self.sim_dir.name,
-                               '--custom-location', f'{latitude.value()},{longitude.value()},0,0']
+                               '--custom-location',
+                               f'{latitude.value()},{longitude.value()},{altitude.value()},{heading.value()}']
                     self.owned.append(subprocess.Popen(command, cwd=str(ardupilot_root), start_new_session=True))
                     self.owned.append(subprocess.Popen(['ros2', 'launch', 'mavros', 'apm.launch',
                         'namespace:=' + target,
