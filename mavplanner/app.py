@@ -10,7 +10,7 @@ from pathlib import Path
 from math import isfinite
 
 from PyQt5.QtCore import QEvent, QObject, QTimer, pyqtSignal
-from PyQt5.QtGui import QKeySequence
+from PyQt5.QtGui import QDoubleValidator, QKeySequence
 from PyQt5.QtWidgets import (
     QAbstractItemView, QApplication, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QFormLayout,
     QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton,
@@ -308,14 +308,12 @@ class Window(QMainWindow):
         form.addRow('Serial device', device)
         form.addRow('Baud rate', baud)
         form.addRow('System ID', system)
-        latitude = PasteableDoubleSpinBox()
-        latitude.setRange(-85, 85)
-        latitude.setDecimals(6)
-        latitude.setValue(13.05)
-        longitude = PasteableDoubleSpinBox()
-        longitude.setRange(-180, 180)
-        longitude.setDecimals(6)
-        longitude.setValue(80.25)
+        latitude = QLineEdit('13.05')
+        latitude.setValidator(QDoubleValidator(-85, 85, 6, latitude))
+        latitude.setPlaceholderText('e.g. 13.050000')
+        longitude = QLineEdit('80.25')
+        longitude.setValidator(QDoubleValidator(-180, 180, 6, longitude))
+        longitude.setPlaceholderText('e.g. 80.250000')
         altitude = PasteableDoubleSpinBox()
         altitude.setRange(-100, 10000)
         altitude.setDecimals(1)
@@ -362,6 +360,10 @@ class Window(QMainWindow):
                                'tgt_system:=' + str(system.value())]
                     self.owned.append(subprocess.Popen(command, start_new_session=True))
                 elif selected == 2:
+                    sitl_latitude = float(latitude.text().strip())
+                    sitl_longitude = float(longitude.text().strip())
+                    if not -85 <= sitl_latitude <= 85 or not -180 <= sitl_longitude <= 180:
+                        raise ValueError('SITL latitude or longitude is outside its valid range.')
                     self.sim_dir = tempfile.TemporaryDirectory(prefix='mavplanner-sitl-')
                     ardupilot_root = Path(os.environ.get('MAVPLANNER_ARDUPILOT_DIR',
                                                          str(Path.home() / 'ardupilot')))
@@ -378,7 +380,7 @@ class Window(QMainWindow):
                                '--map', '--console', '--out=udp:127.0.0.1:' + mavros_port,
                                '--use-dir', self.sim_dir.name,
                                '--custom-location',
-                               f'{latitude.value()},{longitude.value()},{altitude.value()},{heading.value()}']
+                               f'{sitl_latitude},{sitl_longitude},{altitude.value()},{heading.value()}']
                     self.owned.append(subprocess.Popen(command, cwd=str(ardupilot_root), start_new_session=True))
                     self.owned.append(subprocess.Popen(['ros2', 'launch', 'mavros', 'apm.launch',
                         'namespace:=' + target,
