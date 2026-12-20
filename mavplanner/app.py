@@ -11,7 +11,7 @@ from pathlib import Path
 from math import isfinite
 
 from PyQt5.QtCore import QEvent, QObject, QTimer, pyqtSignal
-from PyQt5.QtGui import QKeySequence
+from PyQt5.QtGui import QClipboard, QKeySequence
 from PyQt5.QtWidgets import (
     QAbstractItemView, QApplication, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QFormLayout,
     QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton,
@@ -64,6 +64,28 @@ class PasteableSpinBox(QSpinBox):
             except ValueError:
                 return False
         return super().eventFilter(watched, event)
+
+
+class CoordinateLineEdit(QLineEdit):
+    """Read the desktop clipboard explicitly for SITL coordinates."""
+    def clipboard_text(self):
+        clipboard = QApplication.clipboard()
+        return (clipboard.text(QClipboard.Clipboard).strip() or
+                clipboard.text(QClipboard.Selection).strip())
+
+    def paste_coordinate(self):
+        text = self.clipboard_text()
+        if not text:
+            QMessageBox.warning(self, 'Paste coordinate',
+                                'The desktop clipboard is empty. Copy a coordinate, then try again.')
+            return
+        self.setText(text)
+
+    def keyPressEvent(self, event):
+        if event.matches(QKeySequence.Paste):
+            self.paste_coordinate()
+            return
+        super().keyPressEvent(event)
 
 
 class Window(QMainWindow):
@@ -312,10 +334,10 @@ class Window(QMainWindow):
         form.addRow('Serial device', device)
         form.addRow('Baud rate', baud)
         form.addRow('System ID', system)
-        latitude = QLineEdit('13.05')
+        latitude = CoordinateLineEdit('13.05')
         latitude.setMinimumWidth(190)
         latitude.setPlaceholderText('e.g. 13.05000000')
-        longitude = QLineEdit('80.25')
+        longitude = CoordinateLineEdit('80.25')
         longitude.setMinimumWidth(190)
         longitude.setPlaceholderText('e.g. 80.25000000')
         altitude = PasteableDoubleSpinBox()
@@ -328,16 +350,23 @@ class Window(QMainWindow):
         heading.setValue(0)
         form.addRow('SITL home latitude', latitude)
         form.addRow('SITL home longitude', longitude)
+        paste_fields = QHBoxLayout()
+        self.button('Paste latitude', latitude.paste_coordinate, paste_fields)
+        self.button('Paste longitude', longitude.paste_coordinate, paste_fields)
+        form.addRow('', paste_fields)
         form.addRow('SITL home altitude AMSL (m)', altitude)
         form.addRow('SITL home heading (° from north)', heading)
 
         paste_coordinates = QPushButton('Paste coordinates')
         paste_coordinates.setToolTip('Paste latitude and longitude from the clipboard')
         def paste_sitl_coordinates():
-            values = re.findall(r'[-+]?\d+(?:\.\d+)?', QApplication.clipboard().text())
+            values = re.findall(r'[-+]?\d+(?:\.\d+)?', latitude.clipboard_text())
             if len(values) >= 2:
                 latitude.setText(values[0])
                 longitude.setText(values[1])
+            else:
+                QMessageBox.warning(dialog, 'Paste coordinates',
+                                    'Copy a latitude, longitude pair such as 12.959571, 80.054060.')
         paste_coordinates.clicked.connect(paste_sitl_coordinates)
         form.addRow('', paste_coordinates)
 
