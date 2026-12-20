@@ -11,7 +11,7 @@ from pathlib import Path
 from math import isfinite
 
 from PyQt5.QtCore import QEvent, QObject, QTimer, pyqtSignal
-from PyQt5.QtGui import QDoubleValidator, QKeySequence
+from PyQt5.QtGui import QKeySequence
 from PyQt5.QtWidgets import (
     QAbstractItemView, QApplication, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QFormLayout,
     QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton,
@@ -313,11 +313,11 @@ class Window(QMainWindow):
         form.addRow('Baud rate', baud)
         form.addRow('System ID', system)
         latitude = QLineEdit('13.05')
-        latitude.setValidator(QDoubleValidator(-85, 85, 6, latitude))
-        latitude.setPlaceholderText('e.g. 13.050000')
+        latitude.setMinimumWidth(190)
+        latitude.setPlaceholderText('e.g. 13.05000000')
         longitude = QLineEdit('80.25')
-        longitude.setValidator(QDoubleValidator(-180, 180, 6, longitude))
-        longitude.setPlaceholderText('e.g. 80.250000')
+        longitude.setMinimumWidth(190)
+        longitude.setPlaceholderText('e.g. 80.25000000')
         altitude = PasteableDoubleSpinBox()
         altitude.setRange(-100, 10000)
         altitude.setDecimals(1)
@@ -352,7 +352,22 @@ class Window(QMainWindow):
         choice.currentIndexChanged.connect(show_sitl_fields)
         show_sitl_fields(choice.currentIndex())
         accept = QPushButton('Connect')
-        accept.clicked.connect(dialog.accept)
+        def accept_connection():
+            if choice.currentIndex() == 2:
+                try:
+                    lat = float(latitude.text().strip())
+                    lon = float(longitude.text().strip())
+                except ValueError:
+                    QMessageBox.warning(dialog, 'SITL home position',
+                                        'Enter numeric latitude and longitude.')
+                    return
+                if (not isfinite(lat) or not isfinite(lon) or
+                        not -85 <= lat <= 85 or not -180 <= lon <= 180):
+                    QMessageBox.warning(dialog, 'SITL home position',
+                                        'Latitude must be -85 to 85; longitude must be -180 to 180.')
+                    return
+            dialog.accept()
+        accept.clicked.connect(accept_connection)
         form.addRow(accept)
         if dialog.exec_():
             selected = choice.currentIndex()
@@ -360,6 +375,15 @@ class Window(QMainWindow):
             if selected == 2:
                 target = 'mavplanner_sitl/mavros'
             try:
+                if selected == 2:
+                    try:
+                        sitl_latitude = float(latitude.text().strip())
+                        sitl_longitude = float(longitude.text().strip())
+                    except ValueError as error:
+                        raise ValueError('Enter numeric SITL home latitude and longitude.') from error
+                    if (not isfinite(sitl_latitude) or not isfinite(sitl_longitude) or
+                            not -85 <= sitl_latitude <= 85 or not -180 <= sitl_longitude <= 180):
+                        raise ValueError('SITL latitude must be between -85 and 85; longitude between -180 and 180.')
                 if selected in (1, 2):
                     executables = subprocess.run(
                         ['ros2', 'pkg', 'executables', 'mavros_extras'],
@@ -374,10 +398,6 @@ class Window(QMainWindow):
                                'tgt_system:=' + str(system.value())]
                     self.owned.append(subprocess.Popen(command, start_new_session=True))
                 elif selected == 2:
-                    sitl_latitude = float(latitude.text().strip())
-                    sitl_longitude = float(longitude.text().strip())
-                    if not -85 <= sitl_latitude <= 85 or not -180 <= sitl_longitude <= 180:
-                        raise ValueError('SITL latitude or longitude is outside its valid range.')
                     self.sim_dir = tempfile.TemporaryDirectory(prefix='mavplanner-sitl-')
                     ardupilot_root = Path(os.environ.get('MAVPLANNER_ARDUPILOT_DIR',
                                                          str(Path.home() / 'ardupilot')))
