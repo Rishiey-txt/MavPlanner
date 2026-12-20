@@ -29,6 +29,7 @@ class Bridge(QObject):
     telemetry = pyqtSignal(dict)
     result = pyqtSignal(str)
     verify = pyqtSignal(object, int)
+    auto_options = pyqtSignal(object, object)
 
 
 class PasteableDoubleSpinBox(QDoubleSpinBox):
@@ -76,6 +77,7 @@ class Window(QMainWindow):
         self.bridge.telemetry.connect(self.telemetry)
         self.bridge.result.connect(self.message)
         self.bridge.verify.connect(self._verify_ui)
+        self.bridge.auto_options.connect(self._start_auto_option_read)
         self.worker = RosWorker(namespace or 'mavros', self.bridge.telemetry.emit)
         self.snapshot = {}
         self.fc_params = {}
@@ -730,6 +732,31 @@ class Window(QMainWindow):
                 self.fail('Terrain mission is not ready: wait for an FC terrain report with zero pending blocks. '
                           'The FC needs terrain data for the flight area.')
                 return
+        # Ground AUTO takeoff needs either pilot throttle or AUTO_OPTIONS bit 1.
+        # The desktop/SITL path has no throttle control, so never silently enter
+        # an AUTO state that will wait until ArduPilot disarms on the ground.
+        if self.snapshot.get('landed') == 1:
+            self.worker.node.get_param('AUTO_OPTIONS', lambda result, error:
+                                       self.bridge.auto_options.emit(result, error))
+            return
+        self._confirm_start_auto()
+
+    def _start_auto_option_read(self, result, error):
+        if error or not result or len(result.values) != 1 or result.values[0].type != 2:
+            self.bridge.result.emit(error or 'Cannot verify AUTO_OPTIONS; AUTO takeoff was not started.')
+            return
+        options = result.values[0].integer_value
+        self.fc_params['AUTO_OPTIONS'] = options
+        if not options & 2:
+            self.bridge.result.emit('AUTO takeoff needs pilot throttle. Disarm, then enable low-throttle '
+                                    'AUTO takeoff and arm again before pressing Start AUTO.')
+            return
+        if not self.connected_now() or not self.snapshot.get('armed'):
+            self.bridge.result.emit('Vehicle disarmed or disconnected before AUTO could start.')
+            return
+        self._confirm_start_auto()
+
+    def _confirm_start_auto(self):
         choice = QMessageBox.question(self, 'Start AUTO',
             'Selected vehicle: ' + self.worker.node.prefix +
             '\nEntering AUTO may start takeoff immediately. Continue?')
@@ -844,7 +871,8 @@ class Window(QMainWindow):
             self.fc_params.get('LAND_SPD_MS'), self.fc_params.get('RTL_ALT_FINAL_M'))
         fmt = lambda seconds: f'{int(seconds//60)}m {int(seconds%60)}s'
         if data.get('landed') == 1 and not data.get('armed') and mission:
-            self.eta.setText('Survey complete · landed')
+            self.eta.setText('Mission stopped · landed' if sequence < len(mission) - 1
+                             else 'Mission ended · landed')
             return
         survey_text = '—' if survey is None else '~' + fmt(survey)
         if hover:
