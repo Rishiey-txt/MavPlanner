@@ -10,7 +10,7 @@ MavPlanner is a native Ubuntu/PyQt5 ground station for ArduCopter survey plannin
 - Python packages provided by the ROS package dependencies, including PyQt5 and Shapely
 - ArduPilot SITL if using the built-in simulator
 
-All vehicle links, commands, missions, telemetry, and terrain requests go through MAVROS. The application does not open a direct MAVLink connection.
+All MavPlanner vehicle links, commands, missions, telemetry, and terrain requests go through MAVROS. The application does not open a direct MAVLink connection. For the built-in SITL option, ArduPilot's MAVProxy is started only as the SITL console/map and forwards its UDP output to MAVROS.
 
 ## Build
 
@@ -49,6 +49,8 @@ The **Connect** dialog can attach to an existing MAVROS instance, start a physic
 ```bash
 MAVPLANNER_ARDUPILOT_DIR=/path/to/ardupilot ./mavplanner/launch_desktop.sh
 ```
+
+When **ArduPilot SITL** is selected, MavPlanner opens MAVProxy's console and map (no Gazebo) and forwards MAVProxy output to MAVROS on UDP port `14551`. Set `MAVPLANNER_SITL_MAVROS_PORT` if that port is already in use.
 
 To use a different terrain overlay location:
 

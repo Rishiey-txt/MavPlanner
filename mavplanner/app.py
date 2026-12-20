@@ -312,13 +312,20 @@ class Window(QMainWindow):
                     if not sim_vehicle.is_file():
                         raise RuntimeError('ArduPilot SITL not found. Set MAVPLANNER_ARDUPILOT_DIR '
                                            'to the ArduPilot checkout.')
+                    # Keep MAVProxy's console/map visible, and forward its output to
+                    # the MAVROS UDP endpoint. MavPlanner still talks to the vehicle
+                    # through MAVROS only; no direct MAVLink client is opened here.
+                    mavros_port = os.environ.get('MAVPLANNER_SITL_MAVROS_PORT', '14551')
                     command = [sys.executable, str(sim_vehicle),
-                               '-v', 'ArduCopter', '-f', 'quad', '-I', '1', '--no-mavproxy', '--no-rebuild',
+                               '-v', 'ArduCopter', '-f', 'quad', '-I', '1', '--no-rebuild',
+                               '--map', '--console', '--out=udp:127.0.0.1:' + mavros_port,
                                '--use-dir', self.sim_dir.name,
                                '--custom-location', f'{latitude.value()},{longitude.value()},0,0']
                     self.owned.append(subprocess.Popen(command, cwd=str(ardupilot_root), start_new_session=True))
                     self.owned.append(subprocess.Popen(['ros2', 'launch', 'mavros', 'apm.launch',
-                        'namespace:=' + target, 'fcu_url:=tcp://127.0.0.1:5770'], start_new_session=True))
+                        'namespace:=' + target,
+                        'fcu_url:=udp://:' + mavros_port + '@127.0.0.1:' + mavros_port],
+                        start_new_session=True))
                 if selected in (1, 2):
                     terrain_prefix = '/' + target.strip('/')
                     terrain_command = ['ros2', 'run', 'mavros_extras', 'terrain_server',
