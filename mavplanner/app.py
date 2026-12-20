@@ -15,6 +15,7 @@ from PyQt5.QtWidgets import (
     QAbstractItemView, QApplication, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QFormLayout,
     QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton,
     QPlainTextEdit, QShortcut, QSpinBox, QStackedWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
+    QInputDialog,
 )
 
 from .map import MapCanvas
@@ -187,6 +188,7 @@ class Window(QMainWindow):
         actions.addLayout(actions_top)
         actions.addLayout(actions_bottom)
         fly_layout.addLayout(actions)
+        self.button('Guided takeoff…', self.guided_takeoff, fly_layout)
         self.takeoff_option = QPushButton('Enable low-throttle AUTO takeoff')
         self.takeoff_option.clicked.connect(self.write_takeoff_option)
         fly_layout.addWidget(self.takeoff_option)
@@ -618,6 +620,30 @@ class Window(QMainWindow):
         self.pending_command = ('mode', mode, time.monotonic() + 8)
         self.worker.node.mode(mode, lambda result, error: self._command_result(
             'mode', mode, bool(result and result.mode_sent), error))
+
+    def guided_takeoff(self):
+        if not self.connected_now():
+            self.fail('Connect to a vehicle before guided takeoff.')
+            return
+        if not self.snapshot.get('armed'):
+            self.fail('Arm the vehicle before guided takeoff.')
+            return
+        altitude, accepted = QInputDialog.getDouble(
+            self, 'Guided takeoff', 'Takeoff altitude above home (m):',
+            max(1.0, self.takeoff.value()), 0.1, 1000.0, 1)
+        if not accepted:
+            return
+        if not self.confirm('Guided takeoff', f'Climb to {altitude:.1f} m above home?'):
+            return
+
+        def mode_result(result, error):
+            if error or not result or not result.mode_sent:
+                self.fail(error or 'Flight controller rejected GUIDED mode.')
+                return
+            self.worker.node.takeoff(altitude, lambda response, problem: self._command_result(
+                'takeoff', f'{altitude:.1f} m', bool(response and response.success), problem))
+
+        self.worker.node.mode('GUIDED', mode_result)
 
     def _command_result(self, kind, expected, accepted, error):
         if not accepted or error:

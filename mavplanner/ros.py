@@ -13,7 +13,7 @@ from rcl_interfaces.msg import ParameterValue, ParameterType
 from rcl_interfaces.srv import GetParameters
 from std_msgs.msg import Float64
 from mavros_msgs.msg import State, ExtendedState, WaypointList, WaypointReached, StatusText, HomePosition, TerrainReport, GPSRAW
-from mavros_msgs.srv import WaypointPush, WaypointPull, SetMode, CommandBool, ParamSetV2, StreamRate, MessageInterval
+from mavros_msgs.srv import WaypointPush, WaypointPull, SetMode, CommandBool, CommandTOL, ParamSetV2, StreamRate, MessageInterval
 from mavros_msgs.msg import Waypoint
 
 from .mission import Item, Point, compare
@@ -163,6 +163,15 @@ class Vehicle(Node):
         req = CommandBool.Request()
         req.value = armed
         self.request(CommandBool, 'cmd/arming', req, callback)
+
+    def takeoff(self, altitude, callback):
+        req = CommandTOL.Request()
+        req.min_pitch = 0.0
+        req.yaw = float('nan')
+        req.latitude = 0.0
+        req.longitude = 0.0
+        req.altitude = float(altitude)
+        self.request(CommandTOL, 'cmd/takeoff', req, callback)
 
     def pull(self, callback):
         self.request(WaypointPull, 'mission/pull', WaypointPull.Request(), callback)
