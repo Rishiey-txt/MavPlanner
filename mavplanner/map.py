@@ -29,9 +29,12 @@ class MapCanvas(QWidget):
         self.last_fix = 0
         self.sequence = 0
         self.follow = True
-        self.tool = 'waypoints'
+        # Panning is the safe default. Waypoint creation requires an explicit tool.
+        self.tool = 'pan'
         self.on_edit = lambda: None
         self.drag = None
+        self.history = []
+        self.history_limit = 50
         self.network = QNetworkAccessManager(self)
         self.cache = QNetworkDiskCache(self)
         cache_dir = Path(QStandardPaths.writableLocation(QStandardPaths.CacheLocation)) / 'tiles'
@@ -51,23 +54,42 @@ class MapCanvas(QWidget):
         return Point(self.center.lat + (self.height()/2-xy.y())/(111_320*self.scale),
                      self.center.lon + (xy.x()-self.width()/2)/(111_320*cos(radians(self.center.lat))*self.scale))
 
+    def record_state(self):
+        state = (list(self.points), list(self.boundary), [list(hole) for hole in self.holes])
+        if self.history and self.history[-1] == state:
+            return
+        self.history.append(state)
+        self.history = self.history[-self.history_limit:]
+
+    def undo(self):
+        if not self.history:
+            return False
+        self.points, self.boundary, self.holes = self.history.pop()
+        self.drag = None
+        self.on_edit()
+        self.update()
+        return True
+
     def mousePressEvent(self, event):
         pos = event.localPos()
         if event.button() != Qt.LeftButton:
             return
-        for i, point in enumerate(self.points):
-            if (self.xy(point)-pos).manhattanLength() < 14:
-                self.drag = ('point', i)
-                return
-        self.drag = ('pan', pos, self.center)
         if self.tool == 'pan':
+            self.drag = ('pan', pos, self.center)
             self.update()
             return
         if self.tool == 'waypoints':
+            for i, point in enumerate(self.points):
+                if (self.xy(point)-pos).manhattanLength() < 14:
+                    self.record_state()
+                    self.drag = ('point', i)
+                    return
+            self.record_state()
             self.points.append(self.geo(pos))
             self.drag = ('point', len(self.points)-1)
             self.on_edit()
         elif self.tool == 'boundary':
+            self.record_state()
             self.boundary.append(self.geo(pos))
             self.on_edit()
         self.update()

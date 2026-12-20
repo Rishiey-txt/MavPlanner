@@ -10,10 +10,11 @@ from pathlib import Path
 from math import isfinite
 
 from PyQt5.QtCore import QObject, QTimer, pyqtSignal
+from PyQt5.QtGui import QKeySequence
 from PyQt5.QtWidgets import (
     QAbstractItemView, QApplication, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QFormLayout,
     QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton,
-    QPlainTextEdit, QSpinBox, QStackedWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
+    QPlainTextEdit, QShortcut, QSpinBox, QStackedWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from .map import MapCanvas
@@ -33,6 +34,8 @@ class Window(QMainWindow):
         super().__init__()
         self.setWindowTitle('MavPlanner')
         self.resize(1380, 860)
+        self.undo_shortcut = QShortcut(QKeySequence.Undo, self)
+        self.undo_shortcut.activated.connect(self.undo)
         self.bridge = Bridge()
         self.bridge.telemetry.connect(self.telemetry)
         self.bridge.result.connect(self.message)
@@ -101,6 +104,7 @@ class Window(QMainWindow):
         tools_bottom = QHBoxLayout()
         self.button('Pan map', lambda: self.set_tool('pan'), tools_top)
         self.button('Add waypoints', lambda: self.set_tool('waypoints'), tools_top)
+        self.button('Undo', self.undo, tools_top)
         self.button('Draw boundary', lambda: self.set_tool('boundary'), tools_bottom)
         self.button('Import KML', self.import_kml, tools_bottom)
         tools.addLayout(tools_top)
@@ -224,6 +228,9 @@ class Window(QMainWindow):
             self.map.holes = []
         self.message('Drag the map to pan' if tool == 'pan' else
                      'Click the map to add ' + ('boundary points' if tool == 'boundary' else 'waypoints'))
+
+    def undo(self):
+        self.message('Undid the last map edit' if self.map.undo() else 'Nothing to undo')
 
     def follow(self):
         self.map.follow = True
@@ -382,6 +389,7 @@ class Window(QMainWindow):
     def grid(self):
         try:
             boundary = self.boundary or Boundary(tuple(self.map.boundary))
+            self.map.record_state()
             self.map.points = generate_grid(boundary, self.spacing.value(), self.margin.value(), self.angle.value())
             self.plan_changed()
             self.map.update()
@@ -393,6 +401,7 @@ class Window(QMainWindow):
         path, _ = QFileDialog.getOpenFileName(self, 'Import KML', '', 'KML (*.kml)')
         if path:
             try:
+                self.map.record_state()
                 self.boundary = parse_kml(path)
                 self.map.boundary = list(self.boundary.outer)
                 self.map.holes = [list(hole) for hole in self.boundary.holes]
@@ -404,6 +413,7 @@ class Window(QMainWindow):
     def remove_selected(self):
         index = self.table.currentRow() - 1
         if 0 <= index < len(self.map.points):
+            self.map.record_state()
             self.map.points.pop(index)
             self.plan_changed()
             self.map.update()
@@ -412,6 +422,7 @@ class Window(QMainWindow):
         index = self.table.currentRow() - 1
         target = index + delta
         if 0 <= index < len(self.map.points) and 0 <= target < len(self.map.points):
+            self.map.record_state()
             self.map.points[index], self.map.points[target] = self.map.points[target], self.map.points[index]
             self.plan_changed()
             self.table.selectRow(target + 1)
@@ -423,6 +434,7 @@ class Window(QMainWindow):
             try:
                 rows = read_waypoints(path)
                 _, mission = split_home(rows)
+                self.map.record_state()
                 self.imported_rows = list(rows)
                 self.imported_mission = list(mission)
                 self.map.points = [item.point for item in mission if item.command == 16]
