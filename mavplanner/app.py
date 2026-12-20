@@ -218,17 +218,18 @@ class Window(QMainWindow):
         actions = QVBoxLayout()
         actions_top = QHBoxLayout()
         actions_bottom = QHBoxLayout()
-        for index, (label, handler) in enumerate([('GUIDED', lambda: self.set_mode('GUIDED')), ('LOITER', lambda: self.set_mode('LOITER')), ('Arm', lambda: self.set_arm(True)),
-                               ('Start AUTO', self.start_auto), ('RTL', lambda: self.set_mode('RTL')),
-                               ('LAND', lambda: self.set_mode('LAND')), ('Disarm', lambda: self.set_arm(False))]):
-            self.button(label, handler, actions_top if index < 3 else actions_bottom)
+        self.mode_choice = QComboBox()
+        self.mode_choice.addItems(['GUIDED', 'AUTO', 'LOITER', 'RTL', 'LAND'])
+        self.mode_choice.setCurrentText('AUTO')
+        actions_top.addWidget(self.mode_choice, 1)
+        self.mode_action = self.button('Set mode', self.apply_selected_mode, actions_top)
+        self.mode_choice.currentTextChanged.connect(self.update_flight_actions)
+        self.arm_action = self.button('Arm', self.toggle_arm, actions_bottom)
+        self.takeoff_action = self.button('Takeoff…', self.guided_takeoff, actions_bottom)
         actions.addLayout(actions_top)
         actions.addLayout(actions_bottom)
         fly_layout.addLayout(actions)
-        self.button('Guided takeoff…', self.guided_takeoff, fly_layout)
-        self.takeoff_option = QPushButton('Enable low-throttle AUTO takeoff')
-        self.takeoff_option.clicked.connect(self.write_takeoff_option)
-        fly_layout.addWidget(self.takeoff_option)
+        self.update_flight_actions()
         self.telemetry_details = QLabel('GPS — · altitude — · speed — · battery —')
         fly_layout.addWidget(self.telemetry_details)
         fly_layout.addWidget(QLabel('Events and FC warnings'))
@@ -621,25 +622,37 @@ class Window(QMainWindow):
         self.worker.node.set_param('WP_SPD', value, False, lambda result, error:
             self._parameter_written('WP_SPD', value, result, error))
 
-    def write_takeoff_option(self):
-        if not self.connected_now() or self.snapshot.get('armed') or 'AUTO_OPTIONS' not in self.fc_params:
-            self.fail('Wait for the FC parameters on a connected, disarmed vehicle before changing AUTO options.')
-            return
-        if not self.confirm('Change AUTO takeoff option', 'Toggle low-throttle AUTO takeoff on the flight controller?'):
-            return
-        self.worker.node.get_param('AUTO_OPTIONS', self._takeoff_option_read)
+    def update_flight_actions(self):
+        mode = self.mode_choice.currentText()
+        armed = bool(self.snapshot.get('armed'))
+        self.mode_action.setText('Start mission' if mode == 'AUTO' and armed else
+                                 'Prepare mission' if mode == 'AUTO' else 'Set ' + mode)
+        self.arm_action.setText('Disarm' if armed else 'Arm')
+        self.takeoff_action.setVisible(mode == 'GUIDED')
+        self.takeoff_action.setEnabled(armed and self.snapshot.get('mode') == 'GUIDED')
 
-    def _takeoff_option_read(self, result, error):
-        if error or not result or len(result.values) != 1:
-            self.bridge.result.emit(error or 'Cannot read AUTO_OPTIONS')
+    def apply_selected_mode(self):
+        mode = self.mode_choice.currentText()
+        if mode == 'AUTO':
+            if self.snapshot.get('armed'):
+                self.start_auto()
+            else:
+                self.prepare_auto()
+        else:
+            self.set_mode(mode)
+
+    def toggle_arm(self):
+        self.set_arm(not bool(self.snapshot.get('armed')))
+
+    def prepare_auto(self):
+        if not self.connected_now() or self.snapshot.get('armed'):
+            self.fail('Connect a disarmed vehicle before preparing the mission.')
             return
-        current = result.values[0]
-        if current.type != 2:
-            self.bridge.result.emit('AUTO_OPTIONS has an unexpected parameter type')
+        if not self.snapshot.get('mission'):
+            self.fail('Upload or read a mission before preparing AUTO.')
             return
-        value = current.integer_value ^ 2
-        self.worker.node.set_param('AUTO_OPTIONS', value, True, lambda written, problem:
-            self._parameter_written('AUTO_OPTIONS', value, written, problem))
+        self.worker.node.get_param('AUTO_OPTIONS', lambda result, error:
+                                   self.bridge.auto_options.emit(result, error))
 
     def _parameter_written(self, name, expected, result, error):
         if error or not result or not result.success:
@@ -748,8 +761,17 @@ class Window(QMainWindow):
         options = result.values[0].integer_value
         self.fc_params['AUTO_OPTIONS'] = options
         if not options & 2:
-            self.bridge.result.emit('AUTO takeoff needs pilot throttle. Disarm, then enable low-throttle '
-                                    'AUTO takeoff and arm again before pressing Start AUTO.')
+            if self.snapshot.get('armed'):
+                self.message('AUTO needs takeoff preparation. Disarm, select AUTO, then press Prepare mission.')
+                return
+            if not self.confirm('Prepare AUTO', 'Enable takeoff without raising transmitter throttle?'):
+                return
+            value = options | 2
+            self.worker.node.set_param('AUTO_OPTIONS', value, True, lambda written, problem:
+                                       self._parameter_written('AUTO_OPTIONS', value, written, problem))
+            return
+        if not self.snapshot.get('armed'):
+            self.message('AUTO takeoff ready. Arm the aircraft, then press Start mission.')
             return
         if not self.connected_now() or not self.snapshot.get('armed'):
             self.bridge.result.emit('Vehicle disarmed or disconnected before AUTO could start.')
@@ -838,9 +860,7 @@ class Window(QMainWindow):
 
     def refresh(self):
         data = self.snapshot
-        option = self.fc_params.get('AUTO_OPTIONS', 0)
-        self.takeoff_option.setText(('Disable' if option & 2 else 'Enable') +
-                                    ' low-throttle AUTO takeoff')
+        self.update_flight_actions()
         if self.pending_command and time.monotonic() > self.pending_command[2]:
             self.message('Vehicle did not confirm ' + str(self.pending_command[1]))
             self.pending_command = None

@@ -44,6 +44,8 @@ The overlay is installed outside the repository at `$HOME/.local/share/mavplanne
 ./mavplanner/launch_desktop.sh
 ```
 
+In **Fly**, choose a flight mode and use the single action beside it. For a survey, upload the mission, select **AUTO**, press **Prepare mission** while disarmed, wait for the ready/verified message, then **Arm** and press **Start mission**. Preparation enables ArduPilot's low-throttle AUTO takeoff option when required. In **GUIDED**, set the mode and arm first; **Takeoff…** then asks for a height above home. **LOITER**, **RTL**, and **LAND** use the same mode selector.
+
 The **Connect** dialog can attach to an existing MAVROS instance, start a physical MAVROS connection, or start ArduPilot SITL with MAVROS and the terrain server. Set `MAVPLANNER_ARDUPILOT_DIR` when the ArduPilot checkout is not `$HOME/ardupilot`:
 
 ```bash
