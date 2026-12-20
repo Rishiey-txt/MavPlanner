@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=MavPlanner
+Comment=ArduCopter survey planning and live monitoring
+Exec=mavplanner
+Terminal=false
+Categories=Science;Education;

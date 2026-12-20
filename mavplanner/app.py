@@ -1,0 +1,752 @@
+"""Desktop entry point for MavPlanner."""
+import argparse
+import sys
+import time
+import os
+import subprocess
+import tempfile
+from datetime import datetime
+from pathlib import Path
+from math import isfinite
+
+from PyQt5.QtCore import QObject, QTimer, pyqtSignal
+from PyQt5.QtWidgets import (
+    QAbstractItemView, QApplication, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QFormLayout,
+    QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton,
+    QPlainTextEdit, QSpinBox, QStackedWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
+)
+
+from .map import MapCanvas
+from .eta import estimate
+from .mission import Boundary, Point, build_mission, compare, controller_rows, generate_grid, parse_kml, read_waypoints, split_home, survey_duration, write_waypoints
+from .ros import RosWorker
+
+
+class Bridge(QObject):
+    telemetry = pyqtSignal(dict)
+    result = pyqtSignal(str)
+    verify = pyqtSignal(object, int)
+
+
+class Window(QMainWindow):
+    def __init__(self, namespace=''):
+        super().__init__()
+        self.setWindowTitle('MavPlanner')
+        self.resize(1380, 860)
+        self.bridge = Bridge()
+        self.bridge.telemetry.connect(self.telemetry)
+        self.bridge.result.connect(self.message)
+        self.bridge.verify.connect(self._verify_ui)
+        self.worker = RosWorker(namespace or 'mavros', self.bridge.telemetry.emit)
+        self.snapshot = {}
+        self.fc_params = {}
+        self.params_requested = False
+        self.telemetry_requested = False
+        self.last_param_request = 0
+        self.boundary = None
+        self.imported_mission = None
+        self.imported_rows = None
+        self.uploaded = False
+        self.upload_pending = False
+        self.upload_version = None
+        self.owned = []
+        self.connection_type = 'External MAVROS'
+        self.pending_command = None
+        self.last_warning = ''
+        self.last_flight_state = None
+        self.sim_dir = None
+        self.build_ui()
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.refresh)
+        self.timer.start(1000)
+
+    def button(self, text, action, parent):
+        button = QPushButton(text)
+        button.clicked.connect(action)
+        parent.addWidget(button)
+        return button
+
+    def build_ui(self):
+        root = QWidget()
+        self.setCentralWidget(root)
+        column = QVBoxLayout(root)
+        header = QHBoxLayout()
+        title = QLabel('MAVPLANNER')
+        title.setObjectName('brand')
+        header.addWidget(title)
+        self.connection = QLabel('Connecting to MAVROS')
+        header.addWidget(self.connection, 1)
+        self.button('Connect', self.connect_dialog, header)
+        self.button('Disconnect', self.disconnect, header)
+        column.addLayout(header)
+        row = QHBoxLayout()
+        column.addLayout(row, 1)
+        self.map = MapCanvas()
+        self.map.on_edit = self.plan_changed
+        row.addWidget(self.map, 3)
+        side = QVBoxLayout()
+        row.addLayout(side, 2)
+        tabs = QHBoxLayout()
+        self.button('Plan', lambda: self.stack.setCurrentIndex(0), tabs)
+        self.button('Fly', lambda: self.stack.setCurrentIndex(1), tabs)
+        self.button('Follow aircraft', self.follow, tabs)
+        side.addLayout(tabs)
+        self.stack = QStackedWidget()
+        side.addWidget(self.stack, 1)
+        plan = QWidget()
+        self.stack.addWidget(plan)
+        layout = QVBoxLayout(plan)
+        tools = QVBoxLayout()
+        tools_top = QHBoxLayout()
+        tools_bottom = QHBoxLayout()
+        self.button('Pan map', lambda: self.set_tool('pan'), tools_top)
+        self.button('Add waypoints', lambda: self.set_tool('waypoints'), tools_top)
+        self.button('Draw boundary', lambda: self.set_tool('boundary'), tools_bottom)
+        self.button('Import KML', self.import_kml, tools_bottom)
+        tools.addLayout(tools_top)
+        tools.addLayout(tools_bottom)
+        layout.addLayout(tools)
+        form = QFormLayout()
+        self.spacing = self.spin(10, 1, 1000)
+        self.margin = self.spin(0, 0, 1000)
+        self.angle = self.spin(0, -180, 180)
+        self.takeoff = self.spin(3, 0.1, 1000)
+        self.survey = self.spin(3, 0.1, 1000)
+        self.speed = self.spin(5, 0.1, 50)
+        self.takeoff.valueChanged.connect(self.plan_changed)
+        self.survey.valueChanged.connect(self.plan_changed)
+        for label, control in [('Pass spacing (m)', self.spacing), ('Margin (m)', self.margin),
+                               ('Sweep angle (°)', self.angle), ('Takeoff above Home (m)', self.takeoff),
+                               ('Survey above terrain (m)', self.survey), ('Waypoint speed (m/s)', self.speed)]:
+            form.addRow(label, control)
+        layout.addLayout(form)
+        controls = QVBoxLayout()
+        controls_top = QHBoxLayout()
+        controls_bottom = QHBoxLayout()
+        self.button('Generate grid', self.grid, controls_top)
+        self.button('Remove selected', self.remove_selected, controls_top)
+        self.button('Move up', lambda: self.reorder(-1), controls_bottom)
+        self.button('Move down', lambda: self.reorder(1), controls_bottom)
+        controls.addLayout(controls_top)
+        controls.addLayout(controls_bottom)
+        layout.addLayout(controls)
+        self.table = QTableWidget(0, 6)
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.setHorizontalHeaderLabels(['#', 'Command', 'Latitude', 'Longitude', 'Frame', 'Height'])
+        self.table.horizontalHeader().setStretchLastSection(True)
+        layout.addWidget(self.table, 1)
+        files = QVBoxLayout()
+        files_top = QHBoxLayout()
+        files_bottom = QHBoxLayout()
+        self.button('Import .waypoints', self.import_waypoints, files_top)
+        self.button('Export .waypoints', self.export_waypoints, files_top)
+        self.button('Upload', self.upload, files_bottom)
+        self.button('Read from FC', self.pull, files_bottom)
+        self.button('Write speed', self.write_speed, files_bottom)
+        files.addLayout(files_top)
+        files.addLayout(files_bottom)
+        layout.addLayout(files)
+        fly = QWidget()
+        self.stack.addWidget(fly)
+        fly_layout = QVBoxLayout(fly)
+        self.state = QLabel('Waiting for vehicle telemetry')
+        self.state.setObjectName('state')
+        fly_layout.addWidget(self.state)
+        self.eta = QLabel('Survey complete —\nLanded after RTL —')
+        self.eta.setObjectName('eta')
+        fly_layout.addWidget(self.eta)
+        self.progress = QLabel('Waypoint —')
+        fly_layout.addWidget(self.progress)
+        self.alert = QLabel('')
+        self.alert.setWordWrap(True)
+        self.alert.setObjectName('alert')
+        fly_layout.addWidget(self.alert)
+        actions = QVBoxLayout()
+        actions_top = QHBoxLayout()
+        actions_bottom = QHBoxLayout()
+        for index, (label, handler) in enumerate([('LOITER', lambda: self.set_mode('LOITER')), ('Arm', lambda: self.set_arm(True)),
+                               ('Start AUTO', self.start_auto), ('RTL', lambda: self.set_mode('RTL')),
+                               ('LAND', lambda: self.set_mode('LAND')), ('Disarm', lambda: self.set_arm(False))]):
+            self.button(label, handler, actions_top if index < 3 else actions_bottom)
+        actions.addLayout(actions_top)
+        actions.addLayout(actions_bottom)
+        fly_layout.addLayout(actions)
+        self.takeoff_option = QPushButton('Enable low-throttle AUTO takeoff')
+        self.takeoff_option.clicked.connect(self.write_takeoff_option)
+        fly_layout.addWidget(self.takeoff_option)
+        self.telemetry_details = QLabel('GPS — · altitude — · speed — · battery —')
+        fly_layout.addWidget(self.telemetry_details)
+        fly_layout.addWidget(QLabel('Events and FC warnings'))
+        self.events = QPlainTextEdit()
+        self.events.setReadOnly(True)
+        fly_layout.addWidget(self.events, 1)
+        self.statusBar().showMessage('Select a connection or attach to existing MAVROS')
+        self.setStyleSheet('''
+            QMainWindow, QWidget { background: #f5f7f6; color: #203848; font: 12pt "Sans"; }
+            #brand { font-size: 19pt; font-weight: 800; color: #185f70; }
+            #state { font-size: 18pt; font-weight: 700; }
+            #eta { font-size: 16pt; line-height: 150%; color: #185f70; padding: 20px; background: #e2efed; }
+            #alert { color: #a1261c; font-weight: 700; }
+            QPushButton { background: #ffffff; border: 1px solid #bbcbcf; padding: 9px 13px; border-radius: 7px; }
+            QPushButton:hover { background: #dceeea; border-color: #21788a; }
+            QPushButton:focus { border: 2px solid #21788a; }
+            QTableWidget, QLineEdit, QDoubleSpinBox, QSpinBox { background: white; }
+        ''')
+
+    def spin(self, value, minimum, maximum):
+        control = QDoubleSpinBox()
+        control.setRange(minimum, maximum)
+        control.setValue(value)
+        control.setDecimals(1)
+        return control
+
+    def message(self, text):
+        self.statusBar().showMessage(text, 12000)
+        if hasattr(self, 'events'):
+            self.events.appendPlainText(datetime.now().strftime('%H:%M:%S') + '  ' + str(text))
+
+    def fail(self, error):
+        QMessageBox.warning(self, 'MavPlanner', str(error))
+
+    def connected_now(self):
+        return (self.snapshot.get('connected') and
+                time.monotonic() - self.snapshot.get('last_state', 0) <= 3)
+
+    def confirm(self, title, message):
+        return QMessageBox.question(self, title,
+            f'{message}\nConnection: {self.connection_type} ({self.worker.node.prefix}). Continue?') == QMessageBox.Yes
+
+    def set_tool(self, tool):
+        self.map.tool = tool
+        if tool == 'boundary' and self.boundary is not None:
+            self.boundary = None
+            self.map.boundary = []
+            self.map.holes = []
+        self.message('Drag the map to pan' if tool == 'pan' else
+                     'Click the map to add ' + ('boundary points' if tool == 'boundary' else 'waypoints'))
+
+    def follow(self):
+        self.map.follow = True
+        if self.map.position:
+            self.map.center = self.map.position
+        self.map.update()
+
+    def connect_dialog(self):
+        if self.snapshot.get('armed'):
+            self.fail('Disarm the current vehicle before changing connections.')
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle('Connect to a vehicle')
+        form = QFormLayout(dialog)
+        choice = QComboBox()
+        choice.addItems(['Attach to MAVROS', 'Physical Drone', 'Start Simulator'])
+        namespace = QLineEdit('mavros')
+        device = QLineEdit('/dev/ttyACM0')
+        baud = QSpinBox()
+        baud.setRange(9600, 921600)
+        baud.setValue(57600)
+        system = QSpinBox()
+        system.setRange(1, 255)
+        system.setValue(1)
+        form.addRow('Connection', choice)
+        form.addRow('MAVROS namespace', namespace)
+        form.addRow('Serial device', device)
+        form.addRow('Baud rate', baud)
+        form.addRow('System ID', system)
+        latitude = QDoubleSpinBox()
+        latitude.setRange(-85, 85)
+        latitude.setDecimals(6)
+        latitude.setValue(13.05)
+        longitude = QDoubleSpinBox()
+        longitude.setRange(-180, 180)
+        longitude.setDecimals(6)
+        longitude.setValue(80.25)
+        form.addRow('Simulator latitude', latitude)
+        form.addRow('Simulator longitude', longitude)
+        accept = QPushButton('Connect')
+        accept.clicked.connect(dialog.accept)
+        form.addRow(accept)
+        if dialog.exec_():
+            selected = choice.currentIndex()
+            target = namespace.text().strip() or ('mavplanner_sitl/mavros' if selected == 2 else 'mavros')
+            if selected == 2:
+                target = 'mavplanner_sitl/mavros'
+            try:
+                if selected in (1, 2):
+                    executables = subprocess.run(
+                        ['ros2', 'pkg', 'executables', 'mavros_extras'],
+                        capture_output=True, text=True, timeout=5, check=True).stdout
+                    if 'mavros_extras terrain_server' not in executables:
+                        raise RuntimeError('MAVROS terrain server is unavailable. Start MavPlanner with '
+                                           'mavplanner/launch_desktop.sh after installing the terrain overlay.')
+                self.stop_owned()
+                if selected == 1:
+                    command = ['ros2', 'launch', 'mavros', 'apm.launch',
+                               'namespace:=' + target, 'fcu_url:=' + device.text() + ':' + str(baud.value()),
+                               'tgt_system:=' + str(system.value())]
+                    self.owned.append(subprocess.Popen(command, start_new_session=True))
+                elif selected == 2:
+                    self.sim_dir = tempfile.TemporaryDirectory(prefix='mavplanner-sitl-')
+                    ardupilot_root = Path(os.environ.get('MAVPLANNER_ARDUPILOT_DIR',
+                                                         str(Path.home() / 'ardupilot')))
+                    sim_vehicle = ardupilot_root / 'Tools' / 'autotest' / 'sim_vehicle.py'
+                    if not sim_vehicle.is_file():
+                        raise RuntimeError('ArduPilot SITL not found. Set MAVPLANNER_ARDUPILOT_DIR '
+                                           'to the ArduPilot checkout.')
+                    command = [sys.executable, str(sim_vehicle),
+                               '-v', 'ArduCopter', '-f', 'quad', '-I', '1', '--no-mavproxy', '--no-rebuild',
+                               '--use-dir', self.sim_dir.name,
+                               '--custom-location', f'{latitude.value()},{longitude.value()},0,0']
+                    self.owned.append(subprocess.Popen(command, cwd=str(ardupilot_root), start_new_session=True))
+                    self.owned.append(subprocess.Popen(['ros2', 'launch', 'mavros', 'apm.launch',
+                        'namespace:=' + target, 'fcu_url:=tcp://127.0.0.1:5770'], start_new_session=True))
+                if selected in (1, 2):
+                    terrain_prefix = '/' + target.strip('/')
+                    terrain_command = ['ros2', 'run', 'mavros_extras', 'terrain_server',
+                                       '--ros-args', '-p', 'auto_download:=true']
+                    for suffix in ('request', 'data', 'check'):
+                        terrain_command += ['-r', f'mavros/terrain/{suffix}:='
+                                            f'{terrain_prefix}/terrain/{suffix}']
+                    self.owned.append(subprocess.Popen(terrain_command, start_new_session=True))
+                self.worker.close()
+                self.worker = RosWorker(target, self.bridge.telemetry.emit)
+                self.snapshot = {}
+                self.connection_type = ('External MAVROS', 'Physical Drone', 'SITL')[selected]
+                self.last_warning = ''
+                self.last_flight_state = None
+                self.fc_params.clear()
+                self.params_requested = False
+                self.telemetry_requested = False
+                self.map.track.clear()
+                self.map.position = None
+            except Exception as error:
+                self.fail(error)
+                return
+            self.message('Attached to ' + self.worker.node.prefix)
+
+    def stop_owned(self):
+        for process in reversed(self.owned):
+            if process.poll() is None:
+                try:
+                    os.killpg(process.pid, 15)
+                    process.wait(timeout=5)
+                except (ProcessLookupError, subprocess.TimeoutExpired):
+                    if process.poll() is None:
+                        os.killpg(process.pid, 9)
+                        process.wait(timeout=5)
+        self.owned.clear()
+        if self.sim_dir:
+            self.sim_dir.cleanup()
+            self.sim_dir = None
+
+    def disconnect(self):
+        if self.snapshot.get('armed'):
+            self.fail('Disarm the current vehicle before disconnecting.')
+            return
+        self.worker.close()
+        self.stop_owned()
+        self.worker = RosWorker('mavplanner_disconnected', self.bridge.telemetry.emit)
+        self.snapshot = {}
+        self.connection_type = 'Disconnected'
+        self.last_warning = ''
+        self.last_flight_state = None
+        self.fc_params.clear()
+        self.params_requested = False
+        self.telemetry_requested = False
+        self.map.position = None
+        self.map.track.clear()
+        self.connection.setText('Disconnected')
+        self.message('Disconnected from vehicle')
+
+    def plan_changed(self):
+        self.imported_rows = None
+        self.imported_mission = None
+        self.render_table()
+
+    def render_table(self):
+        try:
+            mission = self.imported_mission or build_mission(self.map.points, self.takeoff.value(), self.survey.value())
+        except ValueError:
+            mission = []
+        self.table.setRowCount(len(mission))
+        labels = {22: 'TAKEOFF', 16: 'WAYPOINT', 20: 'RTL'}
+        for index, item in enumerate(mission):
+            values = (index + 1, labels.get(item.command, str(item.command)),
+                      f'{item.point.lat:.7f}' if item.command == 16 else '—',
+                      f'{item.point.lon:.7f}' if item.command == 16 else '—',
+                      'Home' if item.frame == 3 else 'Terrain' if item.frame == 10 else 'Global',
+                      f'{item.height:.1f} m' if item.command != 20 else '—')
+            for col, value in enumerate(values):
+                self.table.setItem(index, col, QTableWidgetItem(str(value)))
+
+    def grid(self):
+        try:
+            boundary = self.boundary or Boundary(tuple(self.map.boundary))
+            self.map.points = generate_grid(boundary, self.spacing.value(), self.margin.value(), self.angle.value())
+            self.plan_changed()
+            self.map.update()
+            self.message(f'Generated {len(self.map.points)} route points')
+        except Exception as error:
+            self.fail(error)
+
+    def import_kml(self):
+        path, _ = QFileDialog.getOpenFileName(self, 'Import KML', '', 'KML (*.kml)')
+        if path:
+            try:
+                self.boundary = parse_kml(path)
+                self.map.boundary = list(self.boundary.outer)
+                self.map.holes = [list(hole) for hole in self.boundary.holes]
+                self.map.center = self.boundary.outer[0]
+                self.map.update()
+            except Exception as error:
+                self.fail(error)
+
+    def remove_selected(self):
+        index = self.table.currentRow() - 1
+        if 0 <= index < len(self.map.points):
+            self.map.points.pop(index)
+            self.plan_changed()
+            self.map.update()
+
+    def reorder(self, delta):
+        index = self.table.currentRow() - 1
+        target = index + delta
+        if 0 <= index < len(self.map.points) and 0 <= target < len(self.map.points):
+            self.map.points[index], self.map.points[target] = self.map.points[target], self.map.points[index]
+            self.plan_changed()
+            self.table.selectRow(target + 1)
+            self.map.update()
+
+    def import_waypoints(self):
+        path, _ = QFileDialog.getOpenFileName(self, 'Import mission', '', 'Waypoints (*.waypoints)')
+        if path:
+            try:
+                rows = read_waypoints(path)
+                _, mission = split_home(rows)
+                self.imported_rows = list(rows)
+                self.imported_mission = list(mission)
+                self.map.points = [item.point for item in mission if item.command == 16]
+                self.render_table()
+                self.map.update()
+                self.message(f'Imported {len(mission)} mission items')
+            except Exception as error:
+                self.fail(error)
+
+    def export_waypoints(self):
+        path, _ = QFileDialog.getSaveFileName(self, 'Export mission', '', 'Waypoints (*.waypoints)')
+        if path:
+            try:
+                mission = self.imported_rows or build_mission(
+                    self.map.points, self.takeoff.value(), self.survey.value())
+                write_waypoints(path, mission)
+                self.message('Mission exported')
+            except Exception as error:
+                self.fail(error)
+
+    def pull(self):
+        self.worker.node.pull(lambda result, error: self.bridge.result.emit(error or
+            (f'Read {result.wp_received} items from FC' if result.success else 'FC mission read failed')))
+
+    def upload(self):
+        data = self.snapshot
+        if not self.connected_now() or data.get('armed') or time.monotonic()-data.get('last_fix', 0)>3:
+            self.fail('Connect a disarmed vehicle with current GPS and telemetry before uploading.')
+            return
+        if data.get('fix_type') is None or data['fix_type'] < 3:
+            self.fail('Wait for a confirmed 3D GPS fix from MAVROS before uploading.')
+            return
+        if self.upload_pending:
+            self.fail('Mission transfer is already in progress.')
+            return
+        if not data.get('home'):
+            self.fail('Wait for the flight controller Home position before uploading.')
+            return
+        try:
+            items = self.imported_mission or build_mission(
+                self.map.points, self.takeoff.value(), self.survey.value())
+        except Exception as error:
+            self.fail(error)
+            return
+        if not self.confirm('Upload mission', f'Upload {len(items)} mission items to the flight controller?'):
+            return
+        self.upload_pending = True
+        self.upload_version = self.worker.node.data['mission_version']
+        self.message('Uploading mission')
+        rows = controller_rows(items, data['home'])
+        self.worker.node.push(rows, lambda result, error: self._uploaded(items, len(rows), result, error))
+
+    def _uploaded(self, items, count, result, error):
+        if error or not result or not result.success or result.wp_transfered != count:
+            self.upload_pending = False
+            self.bridge.result.emit(error or 'Mission transfer was incomplete')
+            return
+        self.upload_version = self.worker.node.data['mission_version']
+        self.worker.node.pull(lambda pulled, problem: self._verified(items, pulled, problem))
+
+    def _verified(self, items, result, error):
+        if error or not result or not result.success:
+            self.upload_pending = False
+            self.bridge.result.emit(error or 'Mission readback failed')
+            return
+        self.bridge.verify.emit(items, self.upload_version)
+
+    def _verify_ui(self, items, previous_version):
+        deadline = time.monotonic() + 5
+
+        def check():
+            snapshot = self.worker.node.data
+            actual = snapshot.get('mission', [])
+            if snapshot['mission_version'] <= previous_version and time.monotonic() < deadline:
+                QTimer.singleShot(300, check)
+                return
+            mismatch = (compare(items, actual) if snapshot['mission_version'] > previous_version
+                        else 'No fresh mission list arrived after FC readback.')
+            self.upload_pending = False
+            self.uploaded = mismatch is None
+            self.message('Mission uploaded and verified' if mismatch is None else mismatch)
+
+        check()
+
+    def write_speed(self):
+        if not self.connected_now() or self.snapshot.get('armed') or 'WP_SPD' not in self.fc_params:
+            self.fail('Wait for the FC parameters on a connected, disarmed vehicle before writing speed.')
+            return
+        value = self.speed.value()
+        if not self.confirm('Change waypoint speed', f'Write WP_SPD = {value:.1f} m/s to the flight controller?'):
+            return
+        self.worker.node.set_param('WP_SPD', value, False, lambda result, error:
+            self._parameter_written('WP_SPD', value, result, error))
+
+    def write_takeoff_option(self):
+        if not self.connected_now() or self.snapshot.get('armed') or 'AUTO_OPTIONS' not in self.fc_params:
+            self.fail('Wait for the FC parameters on a connected, disarmed vehicle before changing AUTO options.')
+            return
+        if not self.confirm('Change AUTO takeoff option', 'Toggle low-throttle AUTO takeoff on the flight controller?'):
+            return
+        self.worker.node.get_param('AUTO_OPTIONS', self._takeoff_option_read)
+
+    def _takeoff_option_read(self, result, error):
+        if error or not result or len(result.values) != 1:
+            self.bridge.result.emit(error or 'Cannot read AUTO_OPTIONS')
+            return
+        current = result.values[0]
+        if current.type != 2:
+            self.bridge.result.emit('AUTO_OPTIONS has an unexpected parameter type')
+            return
+        value = current.integer_value ^ 2
+        self.worker.node.set_param('AUTO_OPTIONS', value, True, lambda written, problem:
+            self._parameter_written('AUTO_OPTIONS', value, written, problem))
+
+    def _parameter_written(self, name, expected, result, error):
+        if error or not result or not result.success:
+            self.bridge.result.emit(error or name + ' write failed')
+            return
+        self.worker.node.get_param(name, lambda read, problem:
+            self._parameter_readback(name, expected, read, problem))
+
+    def _parameter_readback(self, name, expected, result, error):
+        if error or not result or len(result.values) != 1:
+            self.bridge.result.emit(error or name + ' readback failed')
+            return
+        value = result.values[0]
+        actual = value.integer_value if name == 'AUTO_OPTIONS' else value.double_value
+        if abs(actual - expected) < 0.01:
+            self.fc_params[name] = actual
+            self.bridge.result.emit(name + ' verified')
+        else:
+            self.bridge.result.emit(name + ' readback mismatch')
+
+    def set_mode(self, mode):
+        if not self.connected_now():
+            self.fail('Connect to a vehicle before changing flight mode.')
+            return
+        if mode in ('RTL', 'LAND') and not self.confirm(mode, f'Switch the aircraft to {mode}?'):
+            return
+        self.pending_command = ('mode', mode, time.monotonic() + 8)
+        self.worker.node.mode(mode, lambda result, error: self._command_result(
+            'mode', mode, bool(result and result.mode_sent), error))
+
+    def _command_result(self, kind, expected, accepted, error):
+        if not accepted or error:
+            self.pending_command = None
+            self.bridge.result.emit(error or f'{expected} rejected by flight controller')
+        else:
+            self.bridge.result.emit(f'{expected} accepted; waiting for vehicle state')
+
+    def set_arm(self, armed):
+        if not self.connected_now():
+            self.fail('Connect to a vehicle before arming or disarming.')
+            return
+        if not armed and self.snapshot.get('landed') != 1:
+            self.fail('Ground disarm requires landed telemetry.')
+            return
+        if armed and not self.confirm('Arm aircraft', 'Arm the aircraft?'):
+            return
+        self.pending_command = ('armed', armed, time.monotonic() + 8)
+        self.worker.node.arm(armed, lambda result, error: self._command_result(
+            'armed', armed, bool(result and result.success), error))
+
+    def start_auto(self):
+        if not self.connected_now() or not self.snapshot.get('armed'):
+            self.fail('Connect and arm the vehicle before starting AUTO.')
+            return
+        mission = self.snapshot.get('mission') or []
+        if not mission:
+            self.fail('Read or upload a mission before starting AUTO.')
+            return
+        if (time.monotonic() - self.snapshot.get('last_fix', 0) > 3 or
+                (self.snapshot.get('fix_type') or 0) < 3 or not self.snapshot.get('home')):
+            self.fail('Wait for current GPS, a confirmed 3D fix, and FC Home before starting AUTO.')
+            return
+        if any(item.frame in (10, 11) for item in mission):
+            pending = self.snapshot.get('terrain_pending')
+            if pending is None or pending > 0:
+                self.fail('Terrain mission is not ready: wait for an FC terrain report with zero pending blocks. '
+                          'The FC needs terrain data for the flight area.')
+                return
+        choice = QMessageBox.question(self, 'Start AUTO',
+            'Selected vehicle: ' + self.worker.node.prefix +
+            '\nEntering AUTO may start takeoff immediately. Continue?')
+        if choice == QMessageBox.Yes:
+            self.set_mode('AUTO')
+
+    def telemetry(self, data):
+        self.snapshot = data
+        self.map.set_vehicle(data)
+        if data.get('connected') and not self.telemetry_requested:
+            self.telemetry_requested = True
+            self.worker.node.start_telemetry(lambda result, error: self.bridge.result.emit(
+                error or ('MAVROS telemetry active' if result and result.success else
+                          'MAVROS extended-state stream was rejected')))
+        if not data.get('connected'):
+            self.telemetry_requested = False
+        mission = data.get('mission') or []
+        self.map.mission_points = [item.point for item in split_home(mission)[1]
+                                   if item.command == 16]
+        if data.get('connected') and (not self.params_requested or
+                                      time.monotonic() - self.last_param_request > 8):
+            self.params_requested = True
+            self.last_param_request = time.monotonic()
+            for name in ('WP_SPD', 'WP_SPD_UP', 'RTL_ALT_M', 'RTL_SPEED_MS',
+                         'RTL_LOIT_TIME', 'LAND_SPD_MS', 'RTL_ALT_FINAL_M', 'AUTO_OPTIONS'):
+                self.worker.node.get_param(name, lambda result, error, name=name:
+                    self._remember_param(name, result, error))
+        if not data.get('connected'):
+            self.params_requested = False
+        connected = data.get('connected')
+        live = self.connected_now()
+        self.connection.setText(f'{self.connection_type} · {self.worker.node.prefix} · ' +
+                                ('connected' if live else 'telemetry stale' if connected else 'disconnected'))
+        landed = {1: 'Landed', 2: 'In flight', 3: 'Taking off', 4: 'Landing'}.get(data.get('landed'), 'Flight state —')
+        self.state.setText(f"{data.get('mode') or 'No mode'} · {'Armed' if data.get('armed') else 'Disarmed'} · {landed}")
+        self.progress.setText('Active mission item ' + str(data.get('sequence', 0)))
+        status = data.get('message', '')
+        if status and status != self.last_warning:
+            self.last_warning = status
+            self.message('FC: ' + status)
+        flight_state = (data.get('mode'), data.get('armed'), data.get('landed'))
+        if data.get('connected') and flight_state != self.last_flight_state:
+            self.last_flight_state = flight_state
+            self.message(f'FC state: {flight_state[0]} · ' +
+                         ('armed' if flight_state[1] else 'disarmed') +
+                         f' · landed state {flight_state[2]}')
+        pending = data.get('terrain_pending')
+        if pending:
+            status = f'Terrain data pending on FC ({pending} blocks). ' + status
+        self.alert.setText(status)
+        if self.pending_command and data.get(self.pending_command[0]) == self.pending_command[1]:
+            self.message('Vehicle confirmed ' + str(self.pending_command[1]))
+            self.pending_command = None
+        battery = data.get('battery')
+        battery_text = f'{battery * 100:.0f}%' if battery is not None and isfinite(battery) and battery >= 0 else '—'
+        voltage = data.get('battery_voltage')
+        current = data.get('battery_current')
+        voltage_text = f'{voltage:.1f} V' if voltage is not None else '—'
+        current_text = f'{current:.1f} A' if current is not None else '—'
+        position = data.get('position')
+        position_text = f'{position.lat:.6f}, {position.lon:.6f}' if position else '—'
+        altitude = data.get('altitude')
+        speed = data.get('speed')
+        self.telemetry_details.setText(
+            f"GPS fix {data.get('fix_type') if data.get('fix_type') is not None else 'unknown'} · "
+            f"satellites {data.get('satellites') if data.get('satellites') is not None else 'unknown'} · {position_text}\n"
+            f"altitude {f'{altitude:.1f} m' if altitude is not None else '—'} · "
+            f"speed {f'{speed:.1f} m/s' if speed is not None else '—'} · "
+            f"battery {battery_text} · {voltage_text} · {current_text}")
+
+    def _remember_param(self, name, result, error):
+        if error or not result or len(result.values) != 1:
+            return
+        value = result.values[0]
+        if value.type == 2:
+            self.fc_params[name] = value.integer_value
+        elif value.type == 3:
+            self.fc_params[name] = value.double_value
+
+    def refresh(self):
+        data = self.snapshot
+        option = self.fc_params.get('AUTO_OPTIONS', 0)
+        self.takeoff_option.setText(('Disable' if option & 2 else 'Enable') +
+                                    ' low-throttle AUTO takeoff')
+        if self.pending_command and time.monotonic() > self.pending_command[2]:
+            self.message('Vehicle did not confirm ' + str(self.pending_command[1]))
+            self.pending_command = None
+        stale = time.monotonic() - data.get('last_fix', 0) > 3
+        if stale and data.get('position'):
+            self.connection.setText(f'{self.connection_type} · {self.worker.node.prefix} · GPS stale')
+        if not self.connected_now() or stale:
+            planned = survey_duration(self.map.points, self.speed.value(), data.get('home'))
+            survey_text = f'~{int(planned//60)}m {int(planned%60)}s' if planned is not None else '—'
+            self.eta.setText('Survey complete ' + survey_text + '\nLanded after RTL —')
+            return
+        mission = data.get('mission') or []
+        _, body = split_home(mission)
+        sequence = data.get('sequence', 0)
+        points = [item.point for index, item in enumerate(mission)
+                  if index >= sequence and item.command == 16]
+        if not mission and not points:
+            points = self.map.points
+        start = data.get('position')
+        speed = self.fc_params.get('WP_SPD', self.speed.value())
+        if data.get('mode') == 'AUTO' and data.get('speed', 0) > 0.5:
+            speed = min(speed, max(0.5, data['speed']))
+        survey, total, hover = estimate(
+            start, points, data.get('home'), speed, data.get('altitude'),
+            self.fc_params.get('WP_SPD_UP'), self.fc_params.get('RTL_ALT_M'),
+            self.fc_params.get('RTL_SPEED_MS'),
+            self.fc_params.get('RTL_LOIT_TIME', 0) / 1000,
+            self.fc_params.get('LAND_SPD_MS'), self.fc_params.get('RTL_ALT_FINAL_M'))
+        fmt = lambda seconds: f'{int(seconds//60)}m {int(seconds%60)}s'
+        if data.get('landed') == 1 and not data.get('armed') and mission:
+            self.eta.setText('Survey complete · landed')
+            return
+        survey_text = '—' if survey is None else '~' + fmt(survey)
+        if hover:
+            landing_text = 'RTL ends in hover'
+        elif total is None:
+            landing_text = '—'
+        else:
+            landing_text = '~' + fmt(total)
+        if data.get('mode') not in ('AUTO', 'RTL') and data.get('armed'):
+            survey_text += ' · paused'
+            landing_text += ' · paused'
+        self.eta.setText('Survey complete ' + survey_text + '\nLanded after RTL ' + landing_text)
+
+    def closeEvent(self, event):
+        self.worker.close()
+        self.stop_owned()
+        super().closeEvent(event)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--attach', default='mavros')
+    args, _ = parser.parse_known_args()
+    app = QApplication(sys.argv[:1])
+    window = Window(args.attach)
+    window.show()
+    sys.exit(app.exec_())
+
+
+if __name__ == '__main__':
+    main()

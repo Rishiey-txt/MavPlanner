@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<kml xmlns="http://www.opengis.net/kml/2.2">
+  <Document>
+    <Placemark>
+      <name>Cricket Ground boundary</name>
+      <Polygon>
+        <outerBoundaryIs>
+          <LinearRing>
+            <coordinates>
+              80.05406050,12.95957160
+              80.05394520,12.95941730
+              80.05391840,12.95912200
+              80.05407120,12.95886320
+              80.05436090,12.95870370
+              80.05468010,12.95876120
+              80.05487320,12.95895470
+              80.05493220,12.95922650
+              80.05480620,12.95952710
+              80.05440650,12.95972840
+              80.05406050,12.95957160
+            </coordinates>
+          </LinearRing>
+        </outerBoundaryIs>
+      </Polygon>
+    </Placemark>
+  </Document>
+</kml>

@@ -1,0 +1,86 @@
+# MavPlanner
+
+MavPlanner is a native Ubuntu/PyQt5 ground station for ArduCopter survey planning and live flight monitoring. It uses ROS 2 and MAVROS for all vehicle communication. It supports KML boundaries, lawnmower grid generation, QGC `.waypoints` missions, live GPS/track display, mission upload/readback verification, flight controls, and online SRTM terrain delivery for terrain-frame missions.
+
+## Requirements
+
+- Ubuntu with ROS 2 Humble
+- MAVROS and `mavros_msgs`
+- `mavros_extras` with the `terrain_server` executable for terrain missions
+- Python packages provided by the ROS package dependencies, including PyQt5 and Shapely
+- ArduPilot SITL if using the built-in simulator
+
+All vehicle links, commands, missions, telemetry, and terrain requests go through MAVROS. The application does not open a direct MAVLink connection.
+
+## Build
+
+```bash
+source /opt/ros/humble/setup.bash
+cd MavPlanner
+colcon build --symlink-install --packages-up-to mavplanner
+source install/setup.bash
+```
+
+Run the tests:
+
+```bash
+colcon test --packages-select mavplanner --return-code-on-test-failure
+colcon test-result --test-result-base build/mavplanner --verbose
+```
+
+## Terrain support
+
+Install the terrain-capable MAVROS overlay:
+
+```bash
+./scripts/install_terrain_mavros.sh
+```
+
+The overlay is installed outside the repository at `$HOME/.local/share/mavplanner-terrain-ws/install` by default. See [TERRAIN_GUIDE.md](TERRAIN_GUIDE.md) for GUI and terminal operation, terrain verification, and troubleshooting.
+
+## Run the application
+
+```bash
+./mavplanner/launch_desktop.sh
+```
+
+The **Connect** dialog can attach to an existing MAVROS instance, start a physical MAVROS connection, or start ArduPilot SITL with MAVROS and the terrain server. Set `MAVPLANNER_ARDUPILOT_DIR` when the ArduPilot checkout is not `$HOME/ardupilot`:
+
+```bash
+MAVPLANNER_ARDUPILOT_DIR=/path/to/ardupilot ./mavplanner/launch_desktop.sh
+```
+
+To use a different terrain overlay location:
+
+```bash
+MAVPLANNER_TERRAIN_OVERLAY=/path/to/terrain-ws/install/setup.bash ./mavplanner/launch_desktop.sh
+```
+
+For terminal-controlled MAVROS plus terrain delivery, use:
+
+```bash
+source /opt/ros/humble/setup.bash
+source "$HOME/.local/share/mavplanner-terrain-ws/install/setup.bash"
+source install/setup.bash
+ros2 launch mavplanner mavros_terrain.launch.py \
+  mavros_namespace:=mavros fcu_url:=/dev/ttyACM0:57600
+```
+
+Then attach MavPlanner to that namespace in a second terminal.
+
+## Included examples
+
+- `boundaries/` contains example KML boundaries and waypoint files.
+- `generated/` contains generated mission examples, including terrain-frame missions.
+
+## Safety and readiness
+
+Keep the ArduPilot pre-arm checks enabled. For a terrain mission, wait for the terrain report to reach `pending: 0` and for all normal pre-arm checks to clear before arming or starting AUTO. Terrain data availability does not by itself prove that a chosen altitude is safe; review terrain accuracy and obstacle clearance separately before physical flight.
+
+## Current verification
+
+The project has been verified with ArduPilot SITL through MAVROS. The Sairam terrain mission uploaded and passed FC readback, SRTM terrain data was downloaded and delivered through MAVROS, the FC reached zero pending terrain blocks, and arm/disarm succeeded. Physical flight-controller verification still requires the target hardware.
+
+## License
+
+Apache-2.0. See [package.xml](package.xml).
