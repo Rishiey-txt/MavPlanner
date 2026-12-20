@@ -111,9 +111,19 @@ class MapCanvas(QWidget):
     def mouseReleaseEvent(self, event):
         self.drag = None
 
-    def wheelEvent(self, event):
-        self.scale = max(0.02, min(50, self.scale * (1.3 if event.angleDelta().y()>0 else 1/1.3)))
+    def zoom_in(self):
+        self.scale = min(50, self.scale * 1.3)
         self.update()
+
+    def zoom_out(self):
+        self.scale = max(0.02, self.scale / 1.3)
+        self.update()
+
+    def wheelEvent(self, event):
+        if event.angleDelta().y() > 0:
+            self.zoom_in()
+        else:
+            self.zoom_out()
 
     def set_vehicle(self, snapshot):
         position = snapshot.get('position')
