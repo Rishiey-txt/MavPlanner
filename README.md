@@ -1,6 +1,6 @@
 # MavPlanner
 
-MavPlanner is a native Ubuntu/PyQt5 ground station for ArduCopter survey planning and live flight monitoring. It uses ROS 2 and MAVROS for all vehicle communication. It supports KML boundaries, lawnmower grid generation, QGC `.waypoints` missions, live GPS/track display, mission upload/readback verification, flight controls, and online SRTM terrain delivery for terrain-frame missions.
+MavPlanner is a native Ubuntu/PyQt5 ground station for ArduCopter survey planning and live flight monitoring. It uses ROS 2 and MAVROS for all vehicle communication. It supports KML boundaries, lawnmower grid generation, QGC `.waypoints` missions, live GPS/track display, mission upload/readback verification, GUIDED/LOITER/AUTO/RTL/LAND flight controls, and online SRTM terrain delivery for terrain-frame missions.
 
 ## Requirements
 

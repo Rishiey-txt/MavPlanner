@@ -180,7 +180,7 @@ class Window(QMainWindow):
         actions = QVBoxLayout()
         actions_top = QHBoxLayout()
         actions_bottom = QHBoxLayout()
-        for index, (label, handler) in enumerate([('LOITER', lambda: self.set_mode('LOITER')), ('Arm', lambda: self.set_arm(True)),
+        for index, (label, handler) in enumerate([('GUIDED', lambda: self.set_mode('GUIDED')), ('LOITER', lambda: self.set_mode('LOITER')), ('Arm', lambda: self.set_arm(True)),
                                ('Start AUTO', self.start_auto), ('RTL', lambda: self.set_mode('RTL')),
                                ('LAND', lambda: self.set_mode('LAND')), ('Disarm', lambda: self.set_arm(False))]):
             self.button(label, handler, actions_top if index < 3 else actions_bottom)
@@ -613,7 +613,7 @@ class Window(QMainWindow):
         if not self.connected_now():
             self.fail('Connect to a vehicle before changing flight mode.')
             return
-        if mode in ('RTL', 'LAND') and not self.confirm(mode, f'Switch the aircraft to {mode}?'):
+        if mode in ('GUIDED', 'RTL', 'LAND') and not self.confirm(mode, f'Switch the aircraft to {mode}?'):
             return
         self.pending_command = ('mode', mode, time.monotonic() + 8)
         self.worker.node.mode(mode, lambda result, error: self._command_result(
