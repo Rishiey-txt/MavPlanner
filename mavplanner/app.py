@@ -5,6 +5,7 @@ import time
 import os
 import subprocess
 import tempfile
+import re
 from datetime import datetime
 from pathlib import Path
 from math import isfinite
@@ -326,6 +327,16 @@ class Window(QMainWindow):
         form.addRow('SITL home longitude', longitude)
         form.addRow('SITL home altitude AMSL (m)', altitude)
         form.addRow('SITL home heading (° from north)', heading)
+
+        paste_coordinates = QPushButton('Paste coordinates')
+        paste_coordinates.setToolTip('Paste latitude and longitude from the clipboard')
+        def paste_sitl_coordinates():
+            values = re.findall(r'[-+]?\d+(?:\.\d+)?', QApplication.clipboard().text())
+            if len(values) >= 2:
+                latitude.setText(values[0])
+                longitude.setText(values[1])
+        paste_coordinates.clicked.connect(paste_sitl_coordinates)
+        form.addRow('', paste_coordinates)
 
         sitl_fields = (latitude, longitude, altitude, heading)
         def show_sitl_fields(index):
