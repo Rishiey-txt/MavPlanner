@@ -40,6 +40,18 @@ The overlay is installed outside the repository at `$HOME/.local/share/mavplanne
 
 ## Run the application
 
+Use the **Basemap** selector to switch between **Street** (OpenStreetMap) and
+**Satellite** (Esri World Imagery). Satellite offers higher detail where Esri
+has coverage. Attribution appears below the map.
+The basemap does not supply terrain elevation to the flight controller.
+
+For a generated survey, **Mission speed (m/s)** is included in the uploaded
+mission as a DO_CHANGE_SPEED command and verified on readback. It controls the
+survey's horizontal target speed; the measured speed may differ during turns,
+climbs, and acceleration. **Set FC default** separately writes the persistent
+WP_SPD parameter and is not needed to apply the generated mission speed.
+Imported `.waypoints` missions retain their own speed commands, if any.
+
 ```bash
 ./mavplanner/launch_desktop.sh
 ```

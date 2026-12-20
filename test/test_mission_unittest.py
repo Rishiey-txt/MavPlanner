@@ -3,7 +3,7 @@ import time
 import unittest
 from pathlib import Path
 
-from mavplanner.mission import Boundary, Item, Point, build_mission, compare, controller_rows, generate_grid, parse_kml, read_waypoints, write_waypoints
+from mavplanner.mission import Boundary, Item, Point, CHANGE_SPEED, build_mission, compare, controller_rows, generate_grid, parse_kml, read_waypoints, write_waypoints
 from mavplanner.eta import estimate
 from mavplanner.ros import RosWorker, Vehicle, to_waypoint
 from mavplanner.app import Window
@@ -12,6 +12,20 @@ import rclpy
 
 
 class MissionTests(unittest.TestCase):
+    def test_generated_mission_carries_speed_through_upload_and_readback(self):
+        mission = build_mission([Point(13.0002, 80.0002)], 3, 3, 1.0)
+        self.assertEqual([item.command for item in mission], [22, CHANGE_SPEED, 16, 20])
+        self.assertEqual(mission[1].params[:2], (0.0, 1.0))
+        rows = controller_rows(mission, Point(13, 80))
+        self.assertIsNone(compare(mission, rows))
+        changed_speed = list(rows)
+        changed_speed[2] = Item(CHANGE_SPEED, 0, Point(0, 0), 0, (0.0, 8.0, 0.0, 0.0))
+        self.assertIn('command options', compare(mission, changed_speed))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'speed.waypoints'
+            write_waypoints(path, mission)
+            self.assertIsNone(compare(mission, read_waypoints(path)))
+
     def test_grid_and_hole(self):
         boundary = Boundary(
             (Point(13, 80), Point(13, 80.002), Point(13.002, 80.002), Point(13.002, 80)),

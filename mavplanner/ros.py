@@ -28,7 +28,7 @@ def to_waypoint(item):
     wp = Waypoint()
     wp.command, wp.frame = item.command, item.frame
     wp.x_lat, wp.y_long, wp.z_alt = float(item.point.lat), float(item.point.lon), float(item.height)
-    wp.param1, wp.param2, wp.param3, wp.param4 = item.params
+    wp.param1, wp.param2, wp.param3, wp.param4 = map(float, item.params)
     wp.autocontinue = item.advance
     return wp
 
@@ -42,7 +42,8 @@ class Vehicle(Node):
                      'heading': None, 'battery': None, 'landed': None, 'sequence': 0,
                      'mission': [], 'mission_version': 0, 'message': '', 'last_fix': 0, 'home': None,
                      'fix_type': None, 'satellites': None, 'speed': None, 'altitude': None,
-                     'terrain_pending': None, 'last_state': 0,
+                     'terrain_pending': None, 'last_terrain_report': 0, 'last_warning_time': 0,
+                     'last_state': 0,
                      'battery_voltage': None, 'battery_current': None}
         self.lock = threading.RLock()
         latched = QoSProfile(depth=10, reliability=ReliabilityPolicy.RELIABLE,
@@ -93,7 +94,7 @@ class Vehicle(Node):
         self.update(speed=(velocity.x ** 2 + velocity.y ** 2) ** 0.5)
 
     def terrain(self, msg):
-        self.update(terrain_pending=msg.pending)
+        self.update(terrain_pending=msg.pending, last_terrain_report=time.monotonic())
 
     def heading(self, msg):
         self.update(heading=msg.data)
@@ -115,7 +116,7 @@ class Vehicle(Node):
 
     def status(self, msg):
         if msg.severity <= StatusText.WARNING:
-            self.update(message=msg.text)
+            self.update(message=msg.text, last_warning_time=time.monotonic())
 
     def request(self, service_type, name, request, callback, timeout=20):
         client = self.create_client(service_type, self.topic(name))

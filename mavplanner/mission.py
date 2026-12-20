@@ -11,7 +11,7 @@ from shapely import affinity
 from shapely.geometry import LineString, Polygon
 
 EARTH = 6_371_008.8
-WAYPOINT, RTL, TAKEOFF = 16, 20, 22
+WAYPOINT, RTL, TAKEOFF, CHANGE_SPEED = 16, 20, 22, 178
 GLOBAL, ABOVE_HOME, ABOVE_TERRAIN = 0, 3, 10
 FRAME_ALIASES = {5: GLOBAL, 6: ABOVE_HOME, 11: ABOVE_TERRAIN}
 
@@ -172,14 +172,17 @@ def generate_grid(boundary, spacing, margin, angle):
     return [to_geo(c * x - s * y, s * x + c * y) for x, y in route]
 
 
-def build_mission(points, takeoff, survey):
+def build_mission(points, takeoff, survey, speed=5.0):
     if not points or len(points) > 700:
         raise ValueError("Add between 1 and 700 survey points.")
     if not all(isfinite(height) and height > 0 for height in (takeoff, survey)):
         raise ValueError("Takeoff and survey heights must both be positive.")
+    if not isfinite(speed) or not 0.1 <= speed <= 20:
+        raise ValueError("Mission speed must be between 0.1 and 20 m/s.")
     zero = Point(0, 0)
     return [
         Item(TAKEOFF, ABOVE_HOME, zero, takeoff),
+        Item(CHANGE_SPEED, GLOBAL, zero, 0, (0.0, speed, 0.0, 0.0)),
         *(Item(WAYPOINT, ABOVE_TERRAIN, point, survey) for point in points),
         Item(RTL, GLOBAL, zero, 0),
     ]

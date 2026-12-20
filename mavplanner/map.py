@@ -1,14 +1,24 @@
 """A native Qt map canvas with independent vehicle and mission overlays."""
 from math import atan, cos, floor, log, pi, radians, sinh, sin, tan, degrees
+import logging
 import time
 
-from PyQt5.QtCore import QPointF, Qt, QRectF, QUrl, QStandardPaths
+from PyQt5.QtCore import QPointF, Qt, QRectF, QTimer, QUrl, QStandardPaths, pyqtSlot
 from PyQt5.QtGui import QColor, QPainter, QPen, QBrush, QFont, QPixmap
 from PyQt5.QtWidgets import QWidget
-from PyQt5.QtNetwork import QNetworkAccessManager, QNetworkRequest, QNetworkDiskCache
+from PyQt5.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest, QNetworkDiskCache
 from pathlib import Path
 
 from .mission import Point
+
+
+LOG = logging.getLogger(__name__)
+TILE_URLS = {
+    'Street': 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+    'Satellite': ('https://services.arcgisonline.com/ArcGIS/rest/services/'
+                  'World_Imagery/MapServer/tile/{z}/{y}/{x}'),
+}
+MAX_TILE_ZOOM = {'Street': 19, 'Satellite': 19}
 
 
 class MapCanvas(QWidget):
@@ -20,6 +30,7 @@ class MapCanvas(QWidget):
         self.scale = 0.8
         self.points = []
         self.mission_points = []
+        self.mission_point_sequences = []
         self.boundary = []
         self.holes = []
         self.track = []
@@ -43,7 +54,29 @@ class MapCanvas(QWidget):
         self.cache.setMaximumCacheSize(150_000_000)
         self.network.setCache(self.cache)
         self.tiles = {}
+        self.basemap = 'Street'
         self.pending = set()
+        self.tile_requests = {}
+        self.network.finished.connect(self.tile_finished)
+        self.failed_tiles = set()
+        self.tile_errors = {}
+        self.blocked_providers = set()
+        self.tile_retries = {}
+        for basemap in TILE_URLS:
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.timeout.connect(lambda name=basemap: self.retry_tiles(name))
+            self.tile_retries[basemap] = timer
+
+    def set_basemap(self, basemap):
+        if basemap not in TILE_URLS:
+            raise ValueError(f'Unknown basemap: {basemap}')
+        self.basemap = basemap
+        self.scale = min(self.scale, self.maximum_scale())
+        self.update()
+
+    def maximum_scale(self):
+        return 256 * 2 ** MAX_TILE_ZOOM[self.basemap] / (111_320 * 360)
 
     def xy(self, point):
         factor = 111_320 * cos(radians(self.center.lat))
@@ -112,7 +145,7 @@ class MapCanvas(QWidget):
         self.drag = None
 
     def zoom_in(self):
-        self.scale = min(50, self.scale * 1.3)
+        self.scale = min(self.maximum_scale(), self.scale * 1.3)
         self.update()
 
     def zoom_out(self):
@@ -139,19 +172,56 @@ class MapCanvas(QWidget):
         self.sequence = snapshot.get('sequence') or 0
         self.update()
 
-    def tile_finished(self, reply, key):
+    def retry_tiles(self, basemap):
+        self.failed_tiles = {key for key in self.failed_tiles if key[0] != basemap}
+        self.blocked_providers.discard(basemap)
+        self.tile_errors.pop(basemap, None)
+        self.update()
+
+    @pyqtSlot(QNetworkReply)
+    def tile_finished(self, reply):
+        key, deadline = self.tile_requests.pop(reply)
+        basemap = key[0]
+        retry_timer = self.tile_retries[basemap]
+        timed_out = not deadline.isActive()
+        deadline.stop()
         self.pending.discard(key)
-        if reply.error() == reply.NoError:
-            pixmap = QPixmap()
-            if pixmap.loadFromData(reply.readAll()):
-                self.tiles[key] = pixmap
-                if len(self.tiles) > 180:
-                    self.tiles.pop(next(iter(self.tiles)))
-                self.update()
+        status = reply.attribute(QNetworkRequest.HttpStatusCodeAttribute)
+        blocked = reply.hasRawHeader(b'x-blocked') or status in (403, 429)
+        pixmap = QPixmap()
+        if timed_out:
+            error = 'request timed out'
+        elif blocked:
+            error = 'tile provider denied or limited access'
+        elif reply.error() != reply.NoError:
+            error = f'HTTP {status}' if status else reply.errorString()
+        elif not pixmap.loadFromData(reply.readAll()):
+            error = 'server returned an invalid tile image'
+        else:
+            error = ''
+        if error:
+            if error != self.tile_errors.get(basemap):
+                LOG.warning('Map tile %s: %s', key, error)
+            self.tile_errors[basemap] = error
+            self.failed_tiles.add(key)
+            if blocked:
+                self.blocked_providers.add(basemap)
+            wait = 60_000 if blocked else 15_000
+            retry_after = bytes(reply.rawHeader(b'Retry-After'))
+            if retry_after.isdigit() and len(retry_after) <= 6:
+                wait = max(wait, 1000 * int(retry_after))
+            if not retry_timer.isActive() or (blocked and retry_timer.remainingTime() < wait):
+                retry_timer.start(wait)
+        else:
+            self.tiles[key] = pixmap
+            if len(self.tiles) > 180:
+                self.tiles.pop(next(iter(self.tiles)))
         reply.deleteLater()
+        self.update()
 
     def draw_tiles(self, painter):
-        zoom = max(1, min(19, round(log(111_320 * 360 * self.scale / 256, 2))))
+        max_zoom = MAX_TILE_ZOOM[self.basemap]
+        zoom = max(1, min(max_zoom, round(log(111_320 * 360 * self.scale / 256, 2))))
         count = 2 ** zoom
         lat = max(-85, min(85, self.center.lat))
         cx = (self.center.lon + 180) / 360 * count
@@ -159,44 +229,71 @@ class MapCanvas(QWidget):
         pixels_per_tile = max(1, 360 / count * 111_320 * cos(radians(lat)) * self.scale)
         radius_x = min(8, int(self.width()/pixels_per_tile/2)+2)
         radius_y = min(8, int(self.height()/pixels_per_tile/2)+2)
-        for x in range(floor(cx)-radius_x, floor(cx)+radius_x+1):
-            for y in range(floor(cy)-radius_y, floor(cy)+radius_y+1):
-                if not 0 <= y < count:
-                    continue
-                key = (zoom, x % count, y)
-                west = x / count * 360 - 180
-                east = (x+1) / count * 360 - 180
-                north = degrees(atan(sinh(pi * (1 - 2*y/count))))
-                south = degrees(atan(sinh(pi * (1 - 2*(y+1)/count))))
-                top_left = self.xy(Point(north, west))
-                bottom_right = self.xy(Point(south, east))
-                rect = QRectF(top_left, bottom_right).normalized()
-                if key in self.tiles:
-                    painter.drawPixmap(rect, self.tiles[key], QRectF(0, 0, 256, 256))
-                elif key not in self.pending and len(self.pending) < 6:
-                    request = QNetworkRequest(QUrl(f'https://tile.openstreetmap.org/{zoom}/{x % count}/{y}.png'))
-                    request.setRawHeader(b'User-Agent', b'MavPlanner/0.1 (Ubuntu survey planner)')
-                    request.setAttribute(QNetworkRequest.FollowRedirectsAttribute, True)
-                    reply = self.network.get(request)
-                    self.pending.add(key)
-                    reply.finished.connect(lambda reply=reply, key=key: self.tile_finished(reply, key))
+        candidates = [(x, y) for x in range(floor(cx)-radius_x, floor(cx)+radius_x+1)
+                      for y in range(floor(cy)-radius_y, floor(cy)+radius_y+1)]
+        candidates.sort(key=lambda tile: (tile[0]+0.5-cx)**2 + (tile[1]+0.5-cy)**2)
+        visible = QRectF(self.rect())
+        drawn = False
+        pending_count = sum(key[0] == self.basemap for key in self.pending)
+        for x, y in candidates:
+            if not 0 <= y < count:
+                continue
+            key = (self.basemap, zoom, x % count, y)
+            west = (x % count) / count * 360 - 180
+            east = (x % count + 1) / count * 360 - 180
+            north = degrees(atan(sinh(pi * (1 - 2*y/count))))
+            south = degrees(atan(sinh(pi * (1 - 2*(y+1)/count))))
+            top_left = self.xy(Point(north, west))
+            bottom_right = self.xy(Point(south, east))
+            rect = QRectF(top_left, bottom_right).normalized()
+            rect.translate((x // count) * 360 * 111_320 *
+                           cos(radians(self.center.lat)) * self.scale, 0)
+            if not rect.intersects(visible):
+                continue
+            if key in self.tiles:
+                painter.drawPixmap(rect, self.tiles[key], QRectF(0, 0, 256, 256))
+                drawn = True
+            elif (self.basemap not in self.blocked_providers and key not in self.failed_tiles and
+                  key not in self.pending and pending_count < 6):
+                self.request_tile(key)
+                pending_count += 1
+        return drawn
+
+    def request_tile(self, key):
+        basemap, zoom, x, y = key
+        request = QNetworkRequest(QUrl(TILE_URLS[basemap].format(z=zoom, x=x, y=y)))
+        request.setRawHeader(b'User-Agent', b'MavPlanner/0.1 (+https://github.com/Rishiey-txt/MavPlanner)')
+        request.setAttribute(QNetworkRequest.FollowRedirectsAttribute, True)
+        reply = self.network.get(request)
+        self.pending.add(key)
+        deadline = QTimer(reply)
+        deadline.setSingleShot(True)
+        deadline.timeout.connect(reply.abort)
+        self.tile_requests[reply] = (key, deadline)
+        deadline.start(8_000)
 
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
         painter.fillRect(self.rect(), QColor('#e5ebeb'))
-        self.draw_tiles(painter)
-        painter.setPen(QPen(QColor('#cbd5d5'), 1))
-        grid = max(40, int(100*self.scale))
-        for x in range(self.width()//grid+1):
-            painter.drawLine(x*grid, 0, x*grid, self.height())
-        for y in range(self.height()//grid+1):
-            painter.drawLine(0, y*grid, self.width(), y*grid)
+        drawn = self.draw_tiles(painter)
+        if not drawn:
+            painter.setPen(QPen(QColor('#cbd5d5'), 1))
+            grid = max(40, int(100*self.scale))
+            for x in range(self.width()//grid+1):
+                painter.drawLine(x*grid, 0, x*grid, self.height())
+            for y in range(self.height()//grid+1):
+                painter.drawLine(0, y*grid, self.width(), y*grid)
         painter.setPen(QColor('#587070'))
         painter.setFont(QFont('Sans', 10))
-        if not self.tiles:
+        tile_error = self.tile_errors.get(self.basemap)
+        if not drawn and tile_error:
+            painter.drawText(QRectF(18, 14, self.width()-36, 58), Qt.TextWordWrap,
+                             f'Map unavailable: {tile_error}. Retrying automatically.')
+        elif not drawn:
             painter.drawText(18, 28, 'Loading map imagery · mission and aircraft remain visible')
-        painter.drawText(18, self.height()-14, '© OpenStreetMap contributors')
+        if self.basemap == 'Street':
+            painter.drawText(18, self.height()-14, '© OpenStreetMap contributors')
 
         def polyline(points, color, width=2, closed=False):
             painter.setPen(QPen(QColor(color), width))
@@ -215,7 +312,9 @@ class MapCanvas(QWidget):
         shown = self.mission_points if self.mission_points else self.points
         for index, point in enumerate(shown):
             p = self.xy(point)
-            active = index + (2 if self.mission_points else 1) == self.sequence
+            active = ((self.mission_point_sequences[index] == self.sequence)
+                      if index < len(self.mission_point_sequences) else
+                      (index + 1 == self.sequence))
             painter.setPen(Qt.NoPen)
             painter.setBrush(QColor('#f5a447' if active else '#17677a'))
             painter.drawEllipse(p, 11, 11)

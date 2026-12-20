@@ -19,9 +19,9 @@ from PyQt5.QtWidgets import (
     QInputDialog,
 )
 
-from .map import MapCanvas
+from .map import MapCanvas, TILE_URLS
 from .eta import estimate
-from .mission import Boundary, Point, build_mission, compare, controller_rows, generate_grid, parse_kml, read_waypoints, split_home, survey_duration, write_waypoints
+from .mission import Boundary, Point, CHANGE_SPEED, build_mission, compare, controller_rows, generate_grid, parse_kml, read_waypoints, split_home, survey_duration, write_waypoints
 from .ros import RosWorker
 
 
@@ -139,6 +139,13 @@ class Window(QMainWindow):
         header.addWidget(title)
         self.connection = QLabel('Connecting to MAVROS')
         header.addWidget(self.connection, 1)
+        basemap_label = QLabel('Basemap')
+        basemap_choice = QComboBox()
+        basemap_choice.addItems(TILE_URLS.keys())
+        basemap_label.setBuddy(basemap_choice)
+        basemap_choice.setToolTip('Satellite imagery from Esri World Imagery.')
+        header.addWidget(basemap_label)
+        header.addWidget(basemap_choice)
         self.button('Connect', self.connect_dialog, header)
         self.button('Disconnect', self.disconnect, header)
         column.addLayout(header)
@@ -158,7 +165,22 @@ class Window(QMainWindow):
         zoom_out.setToolTip('Zoom out')
         zoom_controls.addStretch(1)
         map_layout.addLayout(zoom_controls)
-        row.addWidget(map_panel, 3)
+        map_column = QVBoxLayout()
+        map_column.addWidget(map_panel, 1)
+        satellite_credit = QLabel(
+            '<a href="https://www.arcgis.com/home/item.html?id=10df2279f9684e4a9f6a7f08febac2a9">'
+            'Esri World Imagery</a> · Esri, Vantor, Earthstar Geographics, and the GIS User Community')
+        satellite_credit.setOpenExternalLinks(True)
+        satellite_credit.setWordWrap(True)
+        satellite_credit.hide()
+        map_column.addWidget(satellite_credit)
+        row.addLayout(map_column, 3)
+
+        def change_basemap(name):
+            self.map.set_basemap(name)
+            satellite_credit.setVisible(name == 'Satellite')
+
+        basemap_choice.currentTextChanged.connect(change_basemap)
         side = QVBoxLayout()
         row.addLayout(side, 2)
         tabs = QHBoxLayout()
@@ -188,23 +210,18 @@ class Window(QMainWindow):
         self.angle = self.spin(0, -180, 180)
         self.takeoff = self.spin(3, 0.1, 1000)
         self.survey = self.spin(3, 0.1, 1000)
-        self.speed = self.spin(5, 0.1, 50)
+        self.speed = self.spin(5, 0.1, 20)
         self.takeoff.valueChanged.connect(self.plan_changed)
         self.survey.valueChanged.connect(self.plan_changed)
+        self.speed.valueChanged.connect(self.render_table)
         for label, control in [('Pass spacing (m)', self.spacing), ('Margin (m)', self.margin),
                                ('Sweep angle (°)', self.angle), ('Takeoff above Home (m)', self.takeoff),
-                               ('Survey above terrain (m)', self.survey), ('Waypoint speed (m/s)', self.speed)]:
+                               ('Survey above terrain (m)', self.survey), ('Mission speed (m/s)', self.speed)]:
             form.addRow(label, control)
         layout.addLayout(form)
-        controls = QVBoxLayout()
-        controls_top = QHBoxLayout()
-        controls_bottom = QHBoxLayout()
-        self.button('Generate grid', self.grid, controls_top)
-        self.button('Remove selected', self.remove_selected, controls_top)
-        self.button('Move up', lambda: self.reorder(-1), controls_bottom)
-        self.button('Move down', lambda: self.reorder(1), controls_bottom)
-        controls.addLayout(controls_top)
-        controls.addLayout(controls_bottom)
+        controls = QHBoxLayout()
+        self.button('Generate grid', self.grid, controls)
+        self.button('Remove selected', self.remove_selected, controls)
         layout.addLayout(controls)
         self.table = QTableWidget(0, 6)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
@@ -218,7 +235,8 @@ class Window(QMainWindow):
         self.button('Export .waypoints', self.export_waypoints, files_top)
         self.button('Upload', self.upload, files_bottom)
         self.button('Read from FC', self.pull, files_bottom)
-        self.button('Write speed', self.write_speed, files_bottom)
+        fc_default_speed = self.button('Set FC default', self.write_speed, files_bottom)
+        fc_default_speed.setToolTip('Persistently changes WP_SPD on the flight controller; generated missions carry their own speed.')
         files.addLayout(files_top)
         files.addLayout(files_bottom)
         layout.addLayout(files)
@@ -237,6 +255,9 @@ class Window(QMainWindow):
         self.alert.setWordWrap(True)
         self.alert.setObjectName('alert')
         fly_layout.addWidget(self.alert)
+        self.terrain_status = QLabel('Terrain: waiting for flight controller')
+        self.terrain_status.setWordWrap(True)
+        fly_layout.addWidget(self.terrain_status)
         actions = QVBoxLayout()
         actions_top = QHBoxLayout()
         actions_bottom = QHBoxLayout()
@@ -350,10 +371,6 @@ class Window(QMainWindow):
         heading.setValue(0)
         form.addRow('SITL home latitude', latitude)
         form.addRow('SITL home longitude', longitude)
-        paste_fields = QHBoxLayout()
-        self.button('Paste latitude', latitude.paste_coordinate, paste_fields)
-        self.button('Paste longitude', longitude.paste_coordinate, paste_fields)
-        form.addRow('', paste_fields)
         form.addRow('SITL home altitude AMSL (m)', altitude)
         form.addRow('SITL home heading (° from north)', heading)
 
@@ -378,6 +395,7 @@ class Window(QMainWindow):
                 label = form.labelForField(field)
                 if label:
                     label.setVisible(visible)
+            paste_coordinates.setVisible(visible)
         choice.currentIndexChanged.connect(show_sitl_fields)
         show_sitl_fields(choice.currentIndex())
         accept = QPushButton('Connect')
@@ -510,17 +528,22 @@ class Window(QMainWindow):
     def plan_changed(self):
         self.imported_rows = None
         self.imported_mission = None
+        self.speed.setEnabled(True)
+        self.speed.setToolTip('Included in generated missions as a speed command.')
         self.render_table()
 
     def render_table(self):
         try:
-            mission = self.imported_mission or build_mission(self.map.points, self.takeoff.value(), self.survey.value())
+            mission = self.imported_mission or build_mission(
+                self.map.points, self.takeoff.value(), self.survey.value(), self.speed.value())
         except ValueError:
             mission = []
         self.table.setRowCount(len(mission))
-        labels = {22: 'TAKEOFF', 16: 'WAYPOINT', 20: 'RTL'}
+        labels = {22: 'TAKEOFF', 16: 'WAYPOINT', 20: 'RTL', CHANGE_SPEED: 'SPEED'}
         for index, item in enumerate(mission):
-            values = (index + 1, labels.get(item.command, str(item.command)),
+            command = (f'SPEED {item.params[1]:.1f} m/s' if item.command == CHANGE_SPEED else
+                       labels.get(item.command, str(item.command)))
+            values = (index + 1, command,
                       f'{item.point.lat:.7f}' if item.command == 16 else '—',
                       f'{item.point.lon:.7f}' if item.command == 16 else '—',
                       'Home' if item.frame == 3 else 'Terrain' if item.frame == 10 else 'Global',
@@ -553,21 +576,19 @@ class Window(QMainWindow):
                 self.fail(error)
 
     def remove_selected(self):
-        index = self.table.currentRow() - 1
+        row = self.table.currentRow()
+        try:
+            mission = self.imported_mission or build_mission(
+                self.map.points, self.takeoff.value(), self.survey.value(), self.speed.value())
+        except ValueError:
+            return
+        if not 0 <= row < len(mission) or mission[row].command != 16:
+            return
+        index = sum(item.command == 16 for item in mission[:row])
         if 0 <= index < len(self.map.points):
             self.map.record_state()
             self.map.points.pop(index)
             self.plan_changed()
-            self.map.update()
-
-    def reorder(self, delta):
-        index = self.table.currentRow() - 1
-        target = index + delta
-        if 0 <= index < len(self.map.points) and 0 <= target < len(self.map.points):
-            self.map.record_state()
-            self.map.points[index], self.map.points[target] = self.map.points[target], self.map.points[index]
-            self.plan_changed()
-            self.table.selectRow(target + 1)
             self.map.update()
 
     def import_waypoints(self):
@@ -579,6 +600,8 @@ class Window(QMainWindow):
                 self.map.record_state()
                 self.imported_rows = list(rows)
                 self.imported_mission = list(mission)
+                self.speed.setEnabled(False)
+                self.speed.setToolTip('Imported missions retain the speed commands in the file.')
                 self.map.points = [item.point for item in mission if item.command == 16]
                 self.render_table()
                 self.map.update()
@@ -591,7 +614,7 @@ class Window(QMainWindow):
         if path:
             try:
                 mission = self.imported_rows or build_mission(
-                    self.map.points, self.takeoff.value(), self.survey.value())
+                    self.map.points, self.takeoff.value(), self.survey.value(), self.speed.value())
                 write_waypoints(path, mission)
                 self.message('Mission exported')
             except Exception as error:
@@ -617,11 +640,15 @@ class Window(QMainWindow):
             return
         try:
             items = self.imported_mission or build_mission(
-                self.map.points, self.takeoff.value(), self.survey.value())
+                self.map.points, self.takeoff.value(), self.survey.value(), self.speed.value())
         except Exception as error:
             self.fail(error)
             return
-        if not self.confirm('Upload mission', f'Upload {len(items)} mission items to the flight controller?'):
+        speed_item = next((item for item in items if item.command == CHANGE_SPEED), None)
+        speed_text = (f'\nMission speed: {speed_item.params[1]:.1f} m/s.' if speed_item else
+                      '\nThis mission has no speed command; the FC default will apply.')
+        if not self.confirm('Upload mission',
+                            f'Upload {len(items)} mission items to the flight controller?' + speed_text):
             return
         self.upload_pending = True
         self.upload_version = self.worker.node.data['mission_version']
@@ -845,8 +872,9 @@ class Window(QMainWindow):
         if not data.get('connected'):
             self.telemetry_requested = False
         mission = data.get('mission') or []
-        self.map.mission_points = [item.point for item in split_home(mission)[1]
-                                   if item.command == 16]
+        self.map.mission_points = [item.point for item in mission if item.command == 16]
+        self.map.mission_point_sequences = [index for index, item in enumerate(mission)
+                                            if item.command == 16]
         if data.get('connected') and (not self.params_requested or
                                       time.monotonic() - self.last_param_request > 8):
             self.params_requested = True
@@ -874,10 +902,7 @@ class Window(QMainWindow):
             self.message(f'FC state: {flight_state[0]} · ' +
                          ('armed' if flight_state[1] else 'disarmed') +
                          f' · landed state {flight_state[2]}')
-        pending = data.get('terrain_pending')
-        if pending:
-            status = f'Terrain data pending on FC ({pending} blocks). ' + status
-        self.alert.setText(status)
+        self.update_vehicle_alerts()
         if self.pending_command and data.get(self.pending_command[0]) == self.pending_command[1]:
             self.message('Vehicle confirmed ' + str(self.pending_command[1]))
             self.pending_command = None
@@ -898,6 +923,27 @@ class Window(QMainWindow):
             f"speed {f'{speed:.1f} m/s' if speed is not None else '—'} · "
             f"battery {battery_text} · {voltage_text} · {current_text}")
 
+    def update_vehicle_alerts(self):
+        if not self.connected_now():
+            self.terrain_status.setText('Terrain: waiting for flight controller')
+            self.alert.clear()
+            return
+        data = self.snapshot
+        pending = data.get('terrain_pending')
+        warning = data.get('message', '')
+        waiting_warning = warning.lower().strip() == 'prearm: waiting for terrain data'
+        terrain_report_time = data.get('last_terrain_report', 0)
+        if waiting_warning and pending == 0 and terrain_report_time > data.get('last_warning_time', 0):
+            warning = ''
+        self.alert.setText(warning)
+        if pending is None or (waiting_warning and warning and pending == 0):
+            terrain_status = 'Waiting for a terrain report'
+        elif pending > 0:
+            terrain_status = f'{pending} blocks pending'
+        else:
+            terrain_status = 'No blocks pending'
+        self.terrain_status.setText(f'Terrain: {terrain_status}')
+
     def _remember_param(self, name, result, error):
         if error or not result or len(result.values) != 1:
             return
@@ -909,6 +955,7 @@ class Window(QMainWindow):
 
     def refresh(self):
         data = self.snapshot
+        self.update_vehicle_alerts()
         self.update_flight_actions()
         if self.pending_command and time.monotonic() > self.pending_command[2]:
             self.message('Vehicle did not confirm ' + str(self.pending_command[1]))
@@ -929,7 +976,8 @@ class Window(QMainWindow):
         if not mission and not points:
             points = self.map.points
         start = data.get('position')
-        speed = self.fc_params.get('WP_SPD', self.speed.value())
+        speed = next((item.params[1] for item in body if item.command == CHANGE_SPEED),
+                     self.fc_params.get('WP_SPD', self.speed.value()))
         if data.get('mode') == 'AUTO' and data.get('speed', 0) > 0.5:
             speed = min(speed, max(0.5, data['speed']))
         survey, total, hover = estimate(
