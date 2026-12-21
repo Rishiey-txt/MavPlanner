@@ -51,11 +51,6 @@ survey's horizontal target speed; the measured speed may differ during turns,
 climbs, and acceleration. **Set FC default** separately writes the persistent
 WP_SPD parameter and is not needed to apply the generated mission speed.
 Imported `.waypoints` missions retain their own speed commands, if any.
-Generated grids start at the sweep endpoint nearest the current aircraft
-position. The route updates automatically when fresh position data arrives and
-is checked again before upload. If arming changes Home enough to change the
-survey start, MavPlanner asks for a corrected upload before AUTO.
-
 The Fly tab labels altitude above Home and above terrain separately. Above
 terrain requires a fresh FC terrain report. Its battery-needed estimate covers
 the remaining mission and RTL and appears after usable capacity/current or
@@ -67,7 +62,7 @@ enter a manual device path.
 ./mavplanner/launch_desktop.sh
 ```
 
-In **Fly**, choose a flight mode and use the single action beside it. For a survey, upload the mission, select **AUTO**, press **Prepare mission** while disarmed, wait for the ready/verified message, then **Arm** and press **Start mission**. Preparation enables ArduPilot's low-throttle AUTO takeoff option when required. In **GUIDED**, set the mode and arm first; **Takeoff…** then asks for a height above home. **LOITER**, **RTL**, and **LAND** use the same mode selector.
+In **Fly**, choose a flight mode and use the single action beside it. For a survey, upload a mission whose first command is TAKEOFF, select **AUTO**, press **Prepare mission** while disarmed, wait for the ready/verified message, then **Arm** and press **Start mission**. The mission's TAKEOFF command starts the climb from the ground; a separate GUIDED takeoff is unnecessary. Preparation enables and verifies ArduPilot's low-throttle AUTO takeoff option when required. If preparation was missed, Start mission attempts to enable and verify the same option before switching to AUTO. In **GUIDED**, set the mode and arm first; **Takeoff…** then asks for a height above home. **LOITER**, **RTL**, and **LAND** use the same mode selector.
 
 The **Connect** dialog can attach to an existing MAVROS instance, start a physical MAVROS connection, or start ArduPilot SITL with MAVROS and the terrain server. Set `MAVPLANNER_ARDUPILOT_DIR` when the ArduPilot checkout is not `$HOME/ardupilot`:
 

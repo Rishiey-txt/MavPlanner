@@ -1,22 +1,6 @@
 from types import SimpleNamespace
 
 from mavplanner.flight_data import auto_serial_device, battery_needed, detected_serial_ports, terrain_altitude
-from mavplanner.mission import Boundary, Point, distance, generate_grid
-
-
-def test_survey_start_tracks_home_without_changing_coverage():
-    boundary = Boundary((Point(13, 80), Point(13, 80.001),
-                         Point(13.001, 80.001), Point(13.001, 80)))
-    base = generate_grid(boundary, 20, 0, 0)
-    for home in (Point(13, 80), Point(13, 80.001),
-                 Point(13.001, 80), Point(13.001, 80.001)):
-        route = generate_grid(boundary, 20, 0, 0, home)
-        assert len(route) == len(base)
-        assert min(distance(home, route[0]), distance(home, route[-1])) == distance(home, route[0])
-        assert { (round(p.lat, 7), round(p.lon, 7)) for p in route } == {
-            (round(p.lat, 7), round(p.lon, 7)) for p in base}
-
-
 def test_battery_estimate_requires_reliable_data():
     assert battery_needed(120, .6, None, None, []) is None
     assert battery_needed(120, .6, -18, 5, []) == 12

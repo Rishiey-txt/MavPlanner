@@ -22,7 +22,7 @@ from PyQt5.QtWidgets import (
 
 from .map import MapCanvas, TILE_URLS
 from .eta import estimate
-from .mission import Boundary, Point, CHANGE_SPEED, build_mission, compare, controller_rows, distance, generate_grid, parse_kml, read_waypoints, split_home, survey_duration, write_waypoints
+from .mission import Boundary, Point, CHANGE_SPEED, build_mission, compare, controller_rows, generate_grid, parse_kml, read_waypoints, split_home, survey_duration, write_waypoints
 from .flight_data import auto_serial_device, battery_needed, detected_serial_ports, terrain_altitude
 from .ros import RosWorker
 
@@ -32,6 +32,7 @@ class Bridge(QObject):
     result = pyqtSignal(str)
     verify = pyqtSignal(object, int)
     auto_options = pyqtSignal(object, object)
+    auto_option_written = pyqtSignal(object, object)
 
 
 class PasteableDoubleSpinBox(QDoubleSpinBox):
@@ -102,6 +103,7 @@ class Window(QMainWindow):
         self.bridge.result.connect(self.message)
         self.bridge.verify.connect(self._verify_ui)
         self.bridge.auto_options.connect(self._start_auto_option_read)
+        self.bridge.auto_option_written.connect(self._auto_option_written)
         self.worker = RosWorker(namespace or 'mavros', self.bridge.telemetry.emit)
         self.snapshot = {}
         self.fc_params = {}
@@ -114,10 +116,9 @@ class Window(QMainWindow):
         self.uploaded = False
         self.upload_pending = False
         self.upload_version = None
-        self.grid_generated = False
-        self.route_home = None
         self.battery_samples = deque(maxlen=300)
         self.last_battery_armed = False
+        self.auto_option_write_pending = False
         self.owned = []
         self.connection_type = 'External MAVROS'
         self.pending_command = None
@@ -161,7 +162,7 @@ class Window(QMainWindow):
         map_layout = QHBoxLayout(map_panel)
         map_layout.setContentsMargins(0, 0, 0, 0)
         self.map = MapCanvas()
-        self.map.on_edit = self.manual_plan_changed
+        self.map.on_edit = self.plan_changed
         map_layout.addWidget(self.map, 1)
         zoom_controls = QVBoxLayout()
         zoom_controls.setContentsMargins(0, 0, 0, 0)
@@ -587,11 +588,6 @@ class Window(QMainWindow):
         self.speed.setToolTip('Included in generated missions as a speed command.')
         self.render_table()
 
-    def manual_plan_changed(self):
-        self.grid_generated = False
-        self.route_home = None
-        self.plan_changed()
-
     def render_table(self):
         try:
             mission = self.imported_mission or build_mission(
@@ -615,40 +611,13 @@ class Window(QMainWindow):
         try:
             boundary = self.boundary or Boundary(tuple(self.map.boundary))
             self.map.record_state()
-            home = self.route_reference(self.snapshot)
             self.map.points = generate_grid(boundary, self.spacing.value(), self.margin.value(),
-                                            self.angle.value(), home)
+                                            self.angle.value())
             self.plan_changed()
-            self.grid_generated = True
-            self.route_home = home
             self.map.update()
             self.message(f'Generated {len(self.map.points)} route points')
         except Exception as error:
             self.fail(error)
-
-    def route_reference(self, data):
-        if data.get('armed'):
-            return data.get('home')
-        if time.monotonic() - data.get('last_fix', 0) <= 3:
-            return data.get('position')
-        return data.get('home')
-
-    def update_grid_start(self, data):
-        if not self.grid_generated or self.upload_pending or data.get('armed'):
-            return
-        home = self.route_reference(data)
-        if home is None or (self.route_home is not None and distance(home, self.route_home) < 2):
-            return
-        boundary = self.boundary or Boundary(tuple(self.map.boundary))
-        route = generate_grid(boundary, self.spacing.value(), self.margin.value(),
-                              self.angle.value(), home)
-        self.route_home = home
-        if route != self.map.points:
-            self.map.record_state()
-            self.map.points = route
-            self.render_table()
-            self.map.update()
-            self.message('Survey start updated for current aircraft position')
 
     def import_kml(self):
         path, _ = QFileDialog.getOpenFileName(self, 'Import KML', '', 'KML (*.kml)')
@@ -688,7 +657,6 @@ class Window(QMainWindow):
                 self.map.record_state()
                 self.imported_rows = list(rows)
                 self.imported_mission = list(mission)
-                self.grid_generated = False
                 self.speed.setEnabled(False)
                 self.speed.setToolTip('Imported missions retain the speed commands in the file.')
                 self.map.points = [item.point for item in mission if item.command == 16]
@@ -715,7 +683,6 @@ class Window(QMainWindow):
 
     def upload(self):
         data = self.snapshot
-        self.update_grid_start(data)
         if not self.connected_now() or data.get('armed') or time.monotonic()-data.get('last_fix', 0)>3:
             self.fail('Connect a disarmed vehicle with current GPS and telemetry before uploading.')
             return
@@ -901,15 +868,6 @@ class Window(QMainWindow):
         if not mission:
             self.fail('Read or upload a mission before starting AUTO.')
             return
-        if self.grid_generated and self.snapshot.get('home'):
-            boundary = self.boundary or Boundary(tuple(self.map.boundary))
-            route = generate_grid(boundary, self.spacing.value(), self.margin.value(),
-                                  self.angle.value(), self.snapshot['home'])
-            uploaded_points = [item.point for item in mission if item.command == 16]
-            if uploaded_points and distance(route[0], uploaded_points[0]) > 0.5:
-                self.fail('Arming Home changed the nearest survey start. Disarm, reupload the '
-                          'updated route, and then start AUTO.')
-                return
         if (time.monotonic() - self.snapshot.get('last_fix', 0) > 3 or
                 (self.snapshot.get('fix_type') or 0) < 3 or not self.snapshot.get('home')):
             self.fail('Wait for current GPS, a confirmed 3D fix, and FC Home before starting AUTO.')
@@ -924,6 +882,10 @@ class Window(QMainWindow):
         # The desktop/SITL path has no throttle control, so never silently enter
         # an AUTO state that will wait until ArduPilot disarms on the ground.
         if self.snapshot.get('landed') == 1:
+            _, commands = split_home(mission)
+            if not commands or commands[0].command != 22:
+                self.fail('Ground AUTO requires TAKEOFF as the first mission command.')
+                return
             self.worker.node.get_param('AUTO_OPTIONS', lambda result, error:
                                        self.bridge.auto_options.emit(result, error))
             return
@@ -931,20 +893,24 @@ class Window(QMainWindow):
 
     def _start_auto_option_read(self, result, error):
         if error or not result or len(result.values) != 1 or result.values[0].type != 2:
+            self.auto_option_write_pending = False
             self.bridge.result.emit(error or 'Cannot verify AUTO_OPTIONS; AUTO takeoff was not started.')
             return
         options = result.values[0].integer_value
         self.fc_params['AUTO_OPTIONS'] = options
         if not options & 2:
-            if self.snapshot.get('armed'):
-                self.message('AUTO needs takeoff preparation. Disarm, select AUTO, then press Prepare mission.')
+            if self.auto_option_write_pending:
+                self.auto_option_write_pending = False
+                self.fail('AUTO_OPTIONS readback did not enable ground takeoff.')
                 return
             if not self.confirm('Prepare AUTO', 'Enable takeoff without raising transmitter throttle?'):
                 return
             value = options | 2
+            self.auto_option_write_pending = True
             self.worker.node.set_param('AUTO_OPTIONS', value, True, lambda written, problem:
-                                       self._parameter_written('AUTO_OPTIONS', value, written, problem))
+                                       self.bridge.auto_option_written.emit(written, problem))
             return
+        self.auto_option_write_pending = False
         if not self.snapshot.get('armed'):
             self.message('AUTO takeoff ready. Arm the aircraft, then press Start mission.')
             return
@@ -952,6 +918,14 @@ class Window(QMainWindow):
             self.bridge.result.emit('Vehicle disarmed or disconnected before AUTO could start.')
             return
         self._confirm_start_auto()
+
+    def _auto_option_written(self, result, error):
+        if error or not result or not result.success:
+            self.auto_option_write_pending = False
+            self.fail(error or 'AUTO_OPTIONS write failed; AUTO takeoff was not started.')
+            return
+        self.worker.node.get_param('AUTO_OPTIONS', lambda read, problem:
+                                   self.bridge.auto_options.emit(read, problem))
 
     def _confirm_start_auto(self):
         choice = QMessageBox.question(self, 'Start AUTO',
@@ -973,7 +947,6 @@ class Window(QMainWindow):
             self.battery_samples.append((now, battery))
         while self.battery_samples and now - self.battery_samples[0][0] > 300:
             self.battery_samples.popleft()
-        self.update_grid_start(data)
         self.map.set_vehicle(data)
         if data.get('connected') and not self.telemetry_requested:
             self.telemetry_requested = True
