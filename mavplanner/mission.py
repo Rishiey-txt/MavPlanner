@@ -131,7 +131,14 @@ def connect_inside(area, start, end, vertices):
     raise ValueError("Two survey passes cannot be connected inside the boundary.")
 
 
-def generate_grid(boundary, spacing, margin, angle):
+def generate_grid(boundary, spacing, margin, angle, home=None):
+    if home is not None:
+        routes = [generate_grid(boundary, spacing, margin, heading)
+                  for heading in (angle, angle + 180)]
+        candidates = [candidate for route in routes
+                      for candidate in (route, list(reversed(route)))]
+        return min(candidates, key=lambda route: (distance(home, route[0]),
+                                                  sum(distance(a, b) for a, b in pairwise(route))))
     if not all(map(isfinite, (spacing, margin, angle))) or spacing <= 0 or margin < 0:
         raise ValueError("Use a positive pass spacing and a nonnegative margin.")
     polygon, to_geo = survey_polygon(boundary)

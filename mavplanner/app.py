@@ -6,6 +6,7 @@ import os
 import subprocess
 import tempfile
 import re
+from collections import deque
 from datetime import datetime
 from pathlib import Path
 from math import isfinite
@@ -21,7 +22,9 @@ from PyQt5.QtWidgets import (
 
 from .map import MapCanvas, TILE_URLS
 from .eta import estimate
-from .mission import Boundary, Point, CHANGE_SPEED, build_mission, compare, controller_rows, generate_grid, parse_kml, read_waypoints, split_home, survey_duration, write_waypoints
+from .mission import Boundary, Point, CHANGE_SPEED, build_mission, compare, controller_rows, distance, generate_grid, parse_kml, read_waypoints, split_home, survey_duration, write_waypoints
+from .flight_data import auto_serial_device, battery_needed, detected_serial_ports, terrain_altitude
+from .rescue import RescuePanel
 from .ros import RosWorker
 
 
@@ -101,6 +104,7 @@ class Window(QMainWindow):
         self.bridge.verify.connect(self._verify_ui)
         self.bridge.auto_options.connect(self._start_auto_option_read)
         self.worker = RosWorker(namespace or 'mavros', self.bridge.telemetry.emit)
+        self.rescue = RescuePanel(self)
         self.snapshot = {}
         self.fc_params = {}
         self.params_requested = False
@@ -112,6 +116,10 @@ class Window(QMainWindow):
         self.uploaded = False
         self.upload_pending = False
         self.upload_version = None
+        self.grid_generated = False
+        self.route_home = None
+        self.battery_samples = deque(maxlen=300)
+        self.last_battery_armed = False
         self.owned = []
         self.connection_type = 'External MAVROS'
         self.pending_command = None
@@ -155,7 +163,7 @@ class Window(QMainWindow):
         map_layout = QHBoxLayout(map_panel)
         map_layout.setContentsMargins(0, 0, 0, 0)
         self.map = MapCanvas()
-        self.map.on_edit = self.plan_changed
+        self.map.on_edit = self.manual_plan_changed
         map_layout.addWidget(self.map, 1)
         zoom_controls = QVBoxLayout()
         zoom_controls.setContentsMargins(0, 0, 0, 0)
@@ -184,8 +192,12 @@ class Window(QMainWindow):
         side = QVBoxLayout()
         row.addLayout(side, 2)
         tabs = QHBoxLayout()
-        self.button('Plan', lambda: self.stack.setCurrentIndex(0), tabs)
-        self.button('Fly', lambda: self.stack.setCurrentIndex(1), tabs)
+        def select_view(index):
+            self.stack.setCurrentIndex(index)
+            self.map.set_view_mode('plan' if index == 0 else 'fly')
+
+        self.button('Plan', lambda: select_view(0), tabs)
+        self.button('Fly', lambda: select_view(1), tabs)
         self.button('Follow aircraft', self.follow, tabs)
         side.addLayout(tabs)
         self.stack = QStackedWidget()
@@ -273,8 +285,18 @@ class Window(QMainWindow):
         actions.addLayout(actions_bottom)
         fly_layout.addLayout(actions)
         self.update_flight_actions()
-        self.telemetry_details = QLabel('GPS — · altitude — · speed — · battery —')
+        self.telemetry_details = QLabel('GPS — · Above Home — · Above terrain — · speed — · battery —')
         fly_layout.addWidget(self.telemetry_details)
+        self.battery_needed_label = QLabel('Battery needed to finish mission and RTL —')
+        fly_layout.addWidget(self.battery_needed_label)
+        rescue_actions = QHBoxLayout()
+        rescue_button = QPushButton('Search and rescue…')
+        rescue_button.clicked.connect(self.rescue.show)
+        rescue_actions.addWidget(rescue_button)
+        trigger = QPushButton('Trigger survey mark')
+        trigger.clicked.connect(lambda: self.rescue.trigger(self.snapshot))
+        rescue_actions.addWidget(trigger)
+        fly_layout.addLayout(rescue_actions)
         fly_layout.addWidget(QLabel('Events and FC warnings'))
         self.events = QPlainTextEdit()
         self.events.setReadOnly(True)
@@ -344,6 +366,30 @@ class Window(QMainWindow):
         choice.addItems(['Attach to MAVROS', 'Physical Drone', 'Start Simulator'])
         namespace = QLineEdit('mavros')
         device = QLineEdit('/dev/ttyACM0')
+        serial_choice = QComboBox()
+        serial_choice.addItem('Auto', 'auto')
+        serial_choice.addItem('Manual device path', 'manual')
+        serial_row = QHBoxLayout()
+        serial_row.addWidget(serial_choice, 1)
+        refresh_serial = QPushButton('Refresh')
+        serial_row.addWidget(refresh_serial)
+        def refresh_serial_ports():
+            selected = serial_choice.currentData()
+            while serial_choice.count() > 2:
+                serial_choice.removeItem(2)
+            for path, label in detected_serial_ports():
+                serial_choice.addItem(label, path)
+            index = serial_choice.findData(selected)
+            serial_choice.setCurrentIndex(index if index >= 0 else 0)
+        refresh_serial.clicked.connect(refresh_serial_ports)
+        refresh_serial_ports()
+        def show_manual_device():
+            visible = choice.currentIndex() == 1 and serial_choice.currentData() == 'manual'
+            device.setVisible(visible)
+            label = form.labelForField(device)
+            if label:
+                label.setVisible(visible)
+        serial_choice.currentIndexChanged.connect(show_manual_device)
         baud = PasteableSpinBox()
         baud.setRange(9600, 921600)
         baud.setValue(57600)
@@ -352,7 +398,8 @@ class Window(QMainWindow):
         system.setValue(1)
         form.addRow('Connection', choice)
         form.addRow('MAVROS namespace', namespace)
-        form.addRow('Serial device', device)
+        form.addRow('Serial device', serial_row)
+        form.addRow('Manual path', device)
         form.addRow('Baud rate', baud)
         form.addRow('System ID', system)
         latitude = CoordinateLineEdit('13.05')
@@ -396,10 +443,21 @@ class Window(QMainWindow):
                 if label:
                     label.setVisible(visible)
             paste_coordinates.setVisible(visible)
+            serial_choice.setVisible(index == 1)
+            refresh_serial.setVisible(index == 1)
+            serial_label = form.labelForField(serial_row)
+            if serial_label:
+                serial_label.setVisible(index == 1)
+            show_manual_device()
         choice.currentIndexChanged.connect(show_sitl_fields)
         show_sitl_fields(choice.currentIndex())
         accept = QPushButton('Connect')
         def accept_connection():
+            if choice.currentIndex() == 1 and serial_choice.currentData() == 'auto':
+                if auto_serial_device(detected_serial_ports()) is None:
+                    QMessageBox.warning(dialog, 'Serial device',
+                        'Auto needs exactly one connected USB serial device. Select a device or enter a manual path.')
+                    return
             if choice.currentIndex() == 2:
                 try:
                     lat = float(latitude.text().strip())
@@ -422,6 +480,8 @@ class Window(QMainWindow):
             if selected == 2:
                 target = 'mavplanner_sitl/mavros'
             try:
+                if '/' + target.strip('/') in self.rescue.connections:
+                    raise ValueError('The survey drone must use a different MAVROS namespace from the response drones.')
                 if selected == 2:
                     try:
                         sitl_latitude = float(latitude.text().strip())
@@ -440,8 +500,15 @@ class Window(QMainWindow):
                                            'mavplanner/launch_desktop.sh after installing the terrain overlay.')
                 self.stop_owned()
                 if selected == 1:
+                    selected_device = serial_choice.currentData()
+                    if selected_device == 'auto':
+                        selected_device = auto_serial_device(detected_serial_ports())
+                    elif selected_device == 'manual':
+                        selected_device = device.text().strip()
+                    if not selected_device:
+                        raise ValueError('Select a serial device or enter a manual path.')
                     command = ['ros2', 'launch', 'mavros', 'apm.launch',
-                               'namespace:=' + target, 'fcu_url:=' + device.text() + ':' + str(baud.value()),
+                               'namespace:=' + target, 'fcu_url:=' + selected_device + ':' + str(baud.value()),
                                'tgt_system:=' + str(system.value())]
                     self.owned.append(subprocess.Popen(command, start_new_session=True))
                 elif selected == 2:
@@ -532,6 +599,11 @@ class Window(QMainWindow):
         self.speed.setToolTip('Included in generated missions as a speed command.')
         self.render_table()
 
+    def manual_plan_changed(self):
+        self.grid_generated = False
+        self.route_home = None
+        self.plan_changed()
+
     def render_table(self):
         try:
             mission = self.imported_mission or build_mission(
@@ -555,12 +627,40 @@ class Window(QMainWindow):
         try:
             boundary = self.boundary or Boundary(tuple(self.map.boundary))
             self.map.record_state()
-            self.map.points = generate_grid(boundary, self.spacing.value(), self.margin.value(), self.angle.value())
+            home = self.route_reference(self.snapshot)
+            self.map.points = generate_grid(boundary, self.spacing.value(), self.margin.value(),
+                                            self.angle.value(), home)
             self.plan_changed()
+            self.grid_generated = True
+            self.route_home = home
             self.map.update()
             self.message(f'Generated {len(self.map.points)} route points')
         except Exception as error:
             self.fail(error)
+
+    def route_reference(self, data):
+        if data.get('armed'):
+            return data.get('home')
+        if time.monotonic() - data.get('last_fix', 0) <= 3:
+            return data.get('position')
+        return data.get('home')
+
+    def update_grid_start(self, data):
+        if not self.grid_generated or self.upload_pending or data.get('armed'):
+            return
+        home = self.route_reference(data)
+        if home is None or (self.route_home is not None and distance(home, self.route_home) < 2):
+            return
+        boundary = self.boundary or Boundary(tuple(self.map.boundary))
+        route = generate_grid(boundary, self.spacing.value(), self.margin.value(),
+                              self.angle.value(), home)
+        self.route_home = home
+        if route != self.map.points:
+            self.map.record_state()
+            self.map.points = route
+            self.render_table()
+            self.map.update()
+            self.message('Survey start updated for current aircraft position')
 
     def import_kml(self):
         path, _ = QFileDialog.getOpenFileName(self, 'Import KML', '', 'KML (*.kml)')
@@ -588,7 +688,7 @@ class Window(QMainWindow):
         if 0 <= index < len(self.map.points):
             self.map.record_state()
             self.map.points.pop(index)
-            self.plan_changed()
+            self.manual_plan_changed()
             self.map.update()
 
     def import_waypoints(self):
@@ -600,6 +700,7 @@ class Window(QMainWindow):
                 self.map.record_state()
                 self.imported_rows = list(rows)
                 self.imported_mission = list(mission)
+                self.grid_generated = False
                 self.speed.setEnabled(False)
                 self.speed.setToolTip('Imported missions retain the speed commands in the file.')
                 self.map.points = [item.point for item in mission if item.command == 16]
@@ -626,6 +727,7 @@ class Window(QMainWindow):
 
     def upload(self):
         data = self.snapshot
+        self.update_grid_start(data)
         if not self.connected_now() or data.get('armed') or time.monotonic()-data.get('last_fix', 0)>3:
             self.fail('Connect a disarmed vehicle with current GPS and telemetry before uploading.')
             return
@@ -811,6 +913,15 @@ class Window(QMainWindow):
         if not mission:
             self.fail('Read or upload a mission before starting AUTO.')
             return
+        if self.grid_generated and self.snapshot.get('home'):
+            boundary = self.boundary or Boundary(tuple(self.map.boundary))
+            route = generate_grid(boundary, self.spacing.value(), self.margin.value(),
+                                  self.angle.value(), self.snapshot['home'])
+            uploaded_points = [item.point for item in mission if item.command == 16]
+            if uploaded_points and distance(route[0], uploaded_points[0]) > 0.5:
+                self.fail('Arming Home changed the nearest survey start. Disarm, reupload the '
+                          'updated route, and then start AUTO.')
+                return
         if (time.monotonic() - self.snapshot.get('last_fix', 0) > 3 or
                 (self.snapshot.get('fix_type') or 0) < 3 or not self.snapshot.get('home')):
             self.fail('Wait for current GPS, a confirmed 3D fix, and FC Home before starting AUTO.')
@@ -863,6 +974,18 @@ class Window(QMainWindow):
 
     def telemetry(self, data):
         self.snapshot = data
+        armed = bool(data.get('armed'))
+        if armed and not self.last_battery_armed:
+            self.battery_samples.clear()
+        self.last_battery_armed = armed
+        battery = data.get('battery')
+        now = time.monotonic()
+        if (armed and battery is not None and isfinite(battery) and 0 <= battery <= 1 and
+                (not self.battery_samples or now - self.battery_samples[-1][0] >= 5)):
+            self.battery_samples.append((now, battery))
+        while self.battery_samples and now - self.battery_samples[0][0] > 300:
+            self.battery_samples.popleft()
+        self.update_grid_start(data)
         self.map.set_vehicle(data)
         if data.get('connected') and not self.telemetry_requested:
             self.telemetry_requested = True
@@ -915,11 +1038,14 @@ class Window(QMainWindow):
         position = data.get('position')
         position_text = f'{position.lat:.6f}, {position.lon:.6f}' if position else '—'
         altitude = data.get('altitude')
+        above_terrain = terrain_altitude(data.get('terrain_height'),
+                                          data.get('last_terrain_report', 0), time.monotonic())
         speed = data.get('speed')
         self.telemetry_details.setText(
             f"GPS fix {data.get('fix_type') if data.get('fix_type') is not None else 'unknown'} · "
             f"satellites {data.get('satellites') if data.get('satellites') is not None else 'unknown'} · {position_text}\n"
-            f"altitude {f'{altitude:.1f} m' if altitude is not None else '—'} · "
+            f"Above Home {f'{altitude:.1f} m' if altitude is not None else '—'} · "
+            f"Above terrain {f'{above_terrain:.1f} m' if above_terrain is not None else '—'} · "
             f"speed {f'{speed:.1f} m/s' if speed is not None else '—'} · "
             f"battery {battery_text} · {voltage_text} · {current_text}")
 
@@ -955,6 +1081,7 @@ class Window(QMainWindow):
 
     def refresh(self):
         data = self.snapshot
+        self.battery_needed_label.setText('Battery needed to finish mission and RTL —')
         self.update_vehicle_alerts()
         self.update_flight_actions()
         if self.pending_command and time.monotonic() > self.pending_command[2]:
@@ -986,6 +1113,10 @@ class Window(QMainWindow):
             self.fc_params.get('RTL_SPEED_MS'),
             self.fc_params.get('RTL_LOIT_TIME', 0) / 1000,
             self.fc_params.get('LAND_SPD_MS'), self.fc_params.get('RTL_ALT_FINAL_M'))
+        needed = battery_needed(total, data.get('battery'), data.get('battery_current'),
+                                data.get('battery_capacity'), list(self.battery_samples))
+        if needed is not None:
+            self.battery_needed_label.setText(f'Battery needed to finish mission and RTL ~{needed:.0f}%')
         fmt = lambda seconds: f'{int(seconds//60)}m {int(seconds%60)}s'
         if data.get('landed') == 1 and not data.get('armed') and mission:
             self.eta.setText('Mission stopped · landed' if sequence < len(mission) - 1
@@ -1004,6 +1135,7 @@ class Window(QMainWindow):
         self.eta.setText('Survey complete ' + survey_text + '\nLanded after RTL ' + landing_text)
 
     def closeEvent(self, event):
+        self.rescue.set_connections({})
         self.worker.close()
         self.stop_owned()
         super().closeEvent(event)

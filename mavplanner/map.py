@@ -29,6 +29,7 @@ class MapCanvas(QWidget):
         self.center = Point(13.05, 80.25)
         self.scale = 0.8
         self.points = []
+        self.view_mode = 'plan'
         self.mission_points = []
         self.mission_point_sequences = []
         self.boundary = []
@@ -73,6 +74,10 @@ class MapCanvas(QWidget):
             raise ValueError(f'Unknown basemap: {basemap}')
         self.basemap = basemap
         self.scale = min(self.scale, self.maximum_scale())
+        self.update()
+
+    def set_view_mode(self, mode):
+        self.view_mode = mode
         self.update()
 
     def maximum_scale(self):
@@ -306,15 +311,17 @@ class MapCanvas(QWidget):
         polyline(self.boundary, '#cf8550', 2, True)
         for hole in self.holes:
             polyline(hole, '#cf8550', 2, True)
-        polyline(self.points, '#21788a', 2)
-        polyline(self.mission_points, '#1850a0', 2)
-        polyline(self.track, '#2d9b7e', 3)
-        shown = self.mission_points if self.mission_points else self.points
+        if self.view_mode == 'plan':
+            polyline(self.points, '#21788a', 2)
+            shown = self.points
+        else:
+            polyline(self.mission_points, '#1850a0', 2)
+            polyline(self.track, '#2d9b7e', 3)
+            shown = self.mission_points
         for index, point in enumerate(shown):
             p = self.xy(point)
-            active = ((self.mission_point_sequences[index] == self.sequence)
-                      if index < len(self.mission_point_sequences) else
-                      (index + 1 == self.sequence))
+            active = (self.view_mode == 'fly' and index < len(self.mission_point_sequences)
+                      and self.mission_point_sequences[index] == self.sequence)
             painter.setPen(Qt.NoPen)
             painter.setBrush(QColor('#f5a447' if active else '#17677a'))
             painter.drawEllipse(p, 11, 11)

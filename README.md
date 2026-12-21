@@ -51,6 +51,17 @@ survey's horizontal target speed; the measured speed may differ during turns,
 climbs, and acceleration. **Set FC default** separately writes the persistent
 WP_SPD parameter and is not needed to apply the generated mission speed.
 Imported `.waypoints` missions retain their own speed commands, if any.
+Generated grids start at the sweep endpoint nearest the current aircraft
+position. The route updates automatically when fresh position data arrives and
+is checked again before upload. If arming changes Home enough to change the
+survey start, MavPlanner asks for a corrected upload before AUTO.
+
+The Fly tab labels altitude above Home and above terrain separately. Above
+terrain requires a fresh FC terrain report. Its battery-needed estimate covers
+the remaining mission and RTL and appears after usable capacity/current or
+observed discharge data is available. In Physical Drone connection, choose
+**Auto** for a single detected USB serial device, select a listed device, or
+enter a manual device path.
 
 ```bash
 ./mavplanner/launch_desktop.sh

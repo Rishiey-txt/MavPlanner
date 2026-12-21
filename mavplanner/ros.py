@@ -34,17 +34,18 @@ def to_waypoint(item):
 
 
 class Vehicle(Node):
-    def __init__(self, namespace, on_update):
-        super().__init__('mavplanner_client')
+    def __init__(self, namespace, on_update, *, node_name='mavplanner_client'):
+        super().__init__(node_name)
         self.prefix = '/' + namespace.strip('/') if namespace.strip('/') else '/mavros'
         self.on_update = on_update
         self.data = {'connected': False, 'armed': False, 'mode': '', 'position': None,
                      'heading': None, 'battery': None, 'landed': None, 'sequence': 0,
                      'mission': [], 'mission_version': 0, 'message': '', 'last_fix': 0, 'home': None,
                      'fix_type': None, 'satellites': None, 'speed': None, 'altitude': None,
-                     'terrain_pending': None, 'last_terrain_report': 0, 'last_warning_time': 0,
+                     'terrain_pending': None, 'terrain_height': None,
+                     'last_terrain_report': 0, 'last_warning_time': 0,
                      'last_state': 0,
-                     'battery_voltage': None, 'battery_current': None}
+                     'battery_voltage': None, 'battery_current': None, 'battery_capacity': None}
         self.lock = threading.RLock()
         latched = QoSProfile(depth=10, reliability=ReliabilityPolicy.RELIABLE,
                              durability=DurabilityPolicy.TRANSIENT_LOCAL)
@@ -94,7 +95,9 @@ class Vehicle(Node):
         self.update(speed=(velocity.x ** 2 + velocity.y ** 2) ** 0.5)
 
     def terrain(self, msg):
-        self.update(terrain_pending=msg.pending, last_terrain_report=time.monotonic())
+        self.update(terrain_pending=msg.pending,
+                    terrain_height=msg.current_height if isfinite(msg.current_height) else None,
+                    last_terrain_report=time.monotonic())
 
     def heading(self, msg):
         self.update(heading=msg.data)
@@ -102,7 +105,8 @@ class Vehicle(Node):
     def battery(self, msg):
         self.update(battery=msg.percentage,
                     battery_voltage=msg.voltage if isfinite(msg.voltage) and msg.voltage >= 0 else None,
-                    battery_current=msg.current if isfinite(msg.current) else None)
+                    battery_current=msg.current if isfinite(msg.current) else None,
+                    battery_capacity=msg.capacity if isfinite(msg.capacity) and msg.capacity > 0 else None)
 
     def home(self, msg):
         self.update(home=Point(msg.geo.latitude, msg.geo.longitude))
@@ -201,10 +205,10 @@ class Vehicle(Node):
 
 
 class RosWorker:
-    def __init__(self, namespace, on_update):
+    def __init__(self, namespace, on_update, *, node_name='mavplanner_client'):
         if not rclpy.ok():
             rclpy.init()
-        self.node = Vehicle(namespace, on_update)
+        self.node = Vehicle(namespace, on_update, node_name=node_name)
         self.executor = SingleThreadedExecutor()
         self.executor.add_node(self.node)
         self.thread = threading.Thread(target=self.executor.spin, daemon=True)
