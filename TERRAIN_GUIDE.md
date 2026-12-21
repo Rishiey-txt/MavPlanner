@@ -19,21 +19,21 @@ Keep `TERRAIN_ENABLE` set to `1` on the flight controller. Do not disable the pr
 From the MavPlanner workspace:
 
 ```bash
-cd /home/rishi/MavPlanner
+cd /path/to/MavPlanner
 ./scripts/install_terrain_mavros.sh
 ```
 
 The script builds the terrain-capable MAVROS overlay at:
 
 ```text
-/home/rishi/.local/share/mavplanner-terrain-ws/install
+$HOME/.local/share/mavplanner-terrain-ws/install
 ```
 
 Verify the terrain server is available:
 
 ```bash
 source /opt/ros/humble/setup.bash
-source /home/rishi/.local/share/mavplanner-terrain-ws/install/setup.bash
+source "$HOME/.local/share/mavplanner-terrain-ws/install/setup.bash"
 ros2 pkg executables mavros_extras
 ```
 
@@ -48,7 +48,7 @@ mavros_extras terrain_server
 Use the project launcher:
 
 ```bash
-cd /home/rishi/MavPlanner
+cd /path/to/MavPlanner
 ./mavplanner/launch_desktop.sh
 ```
 
@@ -76,9 +76,10 @@ The application starts the terrain server automatically for managed SITL and phy
 The terminal launch starts both MAVROS and the terrain server:
 
 ```bash
+cd /path/to/MavPlanner
 source /opt/ros/humble/setup.bash
-source /home/rishi/.local/share/mavplanner-terrain-ws/install/setup.bash
-source /home/rishi/MavPlanner/install/setup.bash
+source "$HOME/.local/share/mavplanner-terrain-ws/install/setup.bash"
+source install/setup.bash
 
 ros2 launch mavplanner mavros_terrain.launch.py \
   mavros_namespace:=mavros \
@@ -96,9 +97,10 @@ ros2 launch mavplanner mavros_terrain.launch.py \
 In another terminal, start the application attached to that MAVROS namespace:
 
 ```bash
+cd /path/to/MavPlanner
 source /opt/ros/humble/setup.bash
-source /home/rishi/.local/share/mavplanner-terrain-ws/install/setup.bash
-source /home/rishi/MavPlanner/install/setup.bash
+source "$HOME/.local/share/mavplanner-terrain-ws/install/setup.bash"
+source install/setup.bash
 
 ros2 launch mavplanner mavplanner.launch.py \
   mavros_namespace:=mavros
@@ -169,7 +171,7 @@ The terrain overlay is not sourced or has not been built:
 
 ```bash
 ./scripts/install_terrain_mavros.sh
-source /home/rishi/.local/share/mavplanner-terrain-ws/install/setup.bash
+source "$HOME/.local/share/mavplanner-terrain-ws/install/setup.bash"
 ros2 pkg executables mavros_extras
 ```
 

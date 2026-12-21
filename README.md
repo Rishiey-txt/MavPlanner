@@ -15,11 +15,16 @@ All MavPlanner vehicle links, commands, missions, telemetry, and terrain request
 ## Build
 
 ```bash
-source /opt/ros/humble/setup.bash
+git clone https://github.com/Rishiey-txt/MavPlanner.git
 cd MavPlanner
+source /opt/ros/humble/setup.bash
+rosdep update
+rosdep install --from-paths . --ignore-src -r -y --rosdistro humble --skip-keys ament_python
 colcon build --symlink-install --packages-up-to mavplanner
 source install/setup.bash
 ```
+
+`ament_python` is supplied by the ROS build environment; the skip option avoids an unresolved rosdep key on Humble.
 
 Run the tests:
 
@@ -93,7 +98,7 @@ Then attach MavPlanner to that namespace in a second terminal.
 ## Included examples
 
 - `boundaries/` contains example KML boundaries and waypoint files.
-- `generated/` contains generated mission examples, including terrain-frame missions.
+- `generated/` contains sample mission files, including terrain-frame missions. Map preview PNGs created while planning stay local and are ignored by Git.
 
 ## Safety and readiness
 
@@ -105,4 +110,4 @@ The project has been verified with ArduPilot SITL through MAVROS. The Sairam ter
 
 ## License
 
-Apache-2.0. See [package.xml](package.xml).
+Apache-2.0. See [LICENSE](LICENSE).

@@ -3,7 +3,7 @@
   <name>mavplanner</name>
   <version>0.1.0</version>
   <description>Ubuntu survey planner and live ArduCopter monitor for ROS 2 MAVROS.</description>
-  <maintainer email="maintainers@example.org">MavPlanner contributors</maintainer>
+  <maintainer email="mavplanner@users.noreply.github.com">MavPlanner Contributors</maintainer>
   <license>Apache-2.0</license>
   <buildtool_depend>ament_python</buildtool_depend>
   <exec_depend>rclpy</exec_depend>
