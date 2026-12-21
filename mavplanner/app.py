@@ -24,7 +24,6 @@ from .map import MapCanvas, TILE_URLS
 from .eta import estimate
 from .mission import Boundary, Point, CHANGE_SPEED, build_mission, compare, controller_rows, distance, generate_grid, parse_kml, read_waypoints, split_home, survey_duration, write_waypoints
 from .flight_data import auto_serial_device, battery_needed, detected_serial_ports, terrain_altitude
-from .rescue import RescuePanel
 from .ros import RosWorker
 
 
@@ -104,7 +103,6 @@ class Window(QMainWindow):
         self.bridge.verify.connect(self._verify_ui)
         self.bridge.auto_options.connect(self._start_auto_option_read)
         self.worker = RosWorker(namespace or 'mavros', self.bridge.telemetry.emit)
-        self.rescue = RescuePanel(self)
         self.snapshot = {}
         self.fc_params = {}
         self.params_requested = False
@@ -289,14 +287,6 @@ class Window(QMainWindow):
         fly_layout.addWidget(self.telemetry_details)
         self.battery_needed_label = QLabel('Battery needed to finish mission and RTL —')
         fly_layout.addWidget(self.battery_needed_label)
-        rescue_actions = QHBoxLayout()
-        rescue_button = QPushButton('Search and rescue…')
-        rescue_button.clicked.connect(self.rescue.show)
-        rescue_actions.addWidget(rescue_button)
-        trigger = QPushButton('Trigger survey mark')
-        trigger.clicked.connect(lambda: self.rescue.trigger(self.snapshot))
-        rescue_actions.addWidget(trigger)
-        fly_layout.addLayout(rescue_actions)
         fly_layout.addWidget(QLabel('Events and FC warnings'))
         self.events = QPlainTextEdit()
         self.events.setReadOnly(True)
@@ -480,8 +470,6 @@ class Window(QMainWindow):
             if selected == 2:
                 target = 'mavplanner_sitl/mavros'
             try:
-                if '/' + target.strip('/') in self.rescue.connections:
-                    raise ValueError('The survey drone must use a different MAVROS namespace from the response drones.')
                 if selected == 2:
                     try:
                         sitl_latitude = float(latitude.text().strip())
@@ -1135,7 +1123,6 @@ class Window(QMainWindow):
         self.eta.setText('Survey complete ' + survey_text + '\nLanded after RTL ' + landing_text)
 
     def closeEvent(self, event):
-        self.rescue.set_connections({})
         self.worker.close()
         self.stop_owned()
         super().closeEvent(event)
