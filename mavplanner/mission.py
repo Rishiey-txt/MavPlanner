@@ -131,7 +131,7 @@ def connect_inside(area, start, end, vertices):
     raise ValueError("Two survey passes cannot be connected inside the boundary.")
 
 
-def generate_grid(boundary, spacing, margin, angle):
+def generate_grid(boundary, spacing, margin, angle, home=None):
     if not all(map(isfinite, (spacing, margin, angle))) or spacing <= 0 or margin < 0:
         raise ValueError("Use a positive pass spacing and a nonnegative margin.")
     polygon, to_geo = survey_polygon(boundary)
@@ -169,10 +169,13 @@ def generate_grid(boundary, spacing, margin, angle):
     if not route:
         raise ValueError("No sweep passes intersect the boundary. Try another sweep angle.")
     c, s = cos(radians(angle)), sin(radians(angle))
-    return [to_geo(c * x - s * y, s * x + c * y) for x, y in route]
+    points = [to_geo(c * x - s * y, s * x + c * y) for x, y in route]
+    if home is not None and distance(home, points[-1]) < distance(home, points[0]):
+        points.reverse()
+    return points
 
 
-def build_mission(points, takeoff, survey, speed=5.0):
+def build_mission(points, takeoff, survey, speed=5.0, terrain=True):
     if not points or len(points) > 700:
         raise ValueError("Add between 1 and 700 survey points.")
     if not all(isfinite(height) and height > 0 for height in (takeoff, survey)):
@@ -180,10 +183,11 @@ def build_mission(points, takeoff, survey, speed=5.0):
     if not isfinite(speed) or not 0.1 <= speed <= 20:
         raise ValueError("Mission speed must be between 0.1 and 20 m/s.")
     zero = Point(0, 0)
+    frame = ABOVE_TERRAIN if terrain else ABOVE_HOME
     return [
         Item(TAKEOFF, ABOVE_HOME, zero, takeoff),
         Item(CHANGE_SPEED, GLOBAL, zero, 0, (0.0, speed, 0.0, 0.0)),
-        *(Item(WAYPOINT, ABOVE_TERRAIN, point, survey) for point in points),
+        *(Item(WAYPOINT, frame, point, survey) for point in points),
         Item(RTL, GLOBAL, zero, 0),
     ]
 

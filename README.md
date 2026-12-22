@@ -95,6 +95,37 @@ ros2 launch mavplanner mavros_terrain.launch.py \
 
 Then attach MavPlanner to that namespace in a second terminal.
 
+## Multi-drone (Swarm tab)
+
+The **Swarm** tab adds more drones next to the main vehicle. Each added drone has its own MAVROS
+connection, so it needs its own namespace (for example `slave1`, `slave2`).
+
+1. **Add drone** opens the same connection dialog as **Connect** (Attach to MAVROS, Physical Drone,
+   or Start Simulator), plus a name and a role:
+   - **Slave**: flies to triggered locations. **Locations to reach** is the number of triggered
+     locations this slave may be sent to before it returns.
+   - **Master (survey)**: telemetry only; its GPS position can be used as a trigger source.
+   Added SITL drones get their own SITL instance, port and namespace automatically.
+2. **Trigger location** adds the master's current GPS position (or a manual latitude, longitude)
+   to the **Triggered locations** list and to the map. This button is the stand-in for the
+   detection step.
+3. Each triggered location is assigned to the first connected slave that still has locations left:
+   - The first location: the slave takes off in **AUTO** (takeoff, then loiter at the point), at the
+     **Slave altitude** set on the tab.
+   - A location triggered while the slave is hovering cuts the hover short and the slave flies there in
+     **GUIDED** at the same altitude. A location triggered while it is still flying there is
+     queued and visited after a full hover.
+   - Each point is hovered for **Hover at each location** seconds (default 10).
+   - When a hover ends with nothing queued, or the slave's location count is used up, it goes
+     **RTL**. RTL is set to return at the current altitude, so it does not climb. After it lands and
+     disarms, the slave is ready for another sortie. Locations that arrive when no slave is
+     available stay **Waiting for a slave** and are assigned when one is free.
+   - Triggering is not blocked by slave GPS: if the slave's position topic is not publishing,
+     arrival is estimated from timing instead.
+
+The dispatch logic lives in `mavplanner/swarm.py` (no ROS or Qt imports) and is covered by
+`test/test_swarm.py`. The slave flight path uses no GPS, geofence or collision checks.
+
 ## Included examples
 
 - `boundaries/` contains example KML boundaries and waypoint files.

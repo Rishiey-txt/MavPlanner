@@ -12,7 +12,7 @@ from geometry_msgs.msg import TwistStamped
 from rcl_interfaces.msg import ParameterValue, ParameterType
 from rcl_interfaces.srv import GetParameters
 from std_msgs.msg import Float64
-from mavros_msgs.msg import State, ExtendedState, WaypointList, WaypointReached, StatusText, HomePosition, TerrainReport, GPSRAW
+from mavros_msgs.msg import State, ExtendedState, WaypointList, WaypointReached, StatusText, HomePosition, TerrainReport, GPSRAW, GlobalPositionTarget
 from mavros_msgs.srv import WaypointPush, WaypointPull, SetMode, CommandBool, CommandTOL, ParamSetV2, StreamRate, MessageInterval
 from mavros_msgs.msg import Waypoint
 
@@ -47,6 +47,10 @@ class Vehicle(Node):
                      'last_state': 0,
                      'battery_voltage': None, 'battery_current': None, 'battery_capacity': None}
         self.lock = threading.RLock()
+        self._service_clients = {}
+        self._pending_requests = []
+        self._request_epoch = 0
+        self._closed = False
         latched = QoSProfile(depth=10, reliability=ReliabilityPolicy.RELIABLE,
                              durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self.create_subscription(State, self.topic('state'), self.state, 10)
@@ -62,12 +66,16 @@ class Vehicle(Node):
         self.create_subscription(WaypointList, self.topic('mission/waypoints'), self.waypoints, latched)
         self.create_subscription(WaypointReached, self.topic('mission/reached'), self.reached, 10)
         self.create_subscription(StatusText, self.topic('statustext/recv'), self.status, qos_profile_sensor_data)
+        self.setpoint_publisher = self.create_publisher(GlobalPositionTarget, self.topic('setpoint_raw/global'), 10)
+        self._request_timer = self.create_timer(0.05, self._poll_requests)
 
     def topic(self, suffix):
         return self.prefix + '/' + suffix
 
     def update(self, **values):
         with self.lock:
+            if self._closed:
+                return
             self.data.update(values)
             snapshot = dict(self.data)
         self.on_update(snapshot)
@@ -80,7 +88,8 @@ class Vehicle(Node):
         self.update(landed=msg.landed_state)
 
     def gps(self, msg):
-        if msg.status.status >= 0:
+        if (msg.status.status >= 0 and isfinite(msg.latitude) and isfinite(msg.longitude) and
+                -90 <= msg.latitude <= 90 and -180 <= msg.longitude <= 180):
             self.update(position=Point(msg.latitude, msg.longitude), last_fix=time.monotonic())
 
     def gps_raw(self, msg):
@@ -88,11 +97,13 @@ class Vehicle(Node):
                     satellites=None if msg.satellites_visible == 255 else msg.satellites_visible)
 
     def relative_alt(self, msg):
-        self.update(altitude=msg.data)
+        if isfinite(msg.data):
+            self.update(altitude=msg.data)
 
     def velocity(self, msg):
         velocity = msg.twist.linear
-        self.update(speed=(velocity.x ** 2 + velocity.y ** 2) ** 0.5)
+        if isfinite(velocity.x) and isfinite(velocity.y):
+            self.update(speed=(velocity.x ** 2 + velocity.y ** 2) ** 0.5)
 
     def terrain(self, msg):
         self.update(terrain_pending=msg.pending,
@@ -100,7 +111,8 @@ class Vehicle(Node):
                     last_terrain_report=time.monotonic())
 
     def heading(self, msg):
-        self.update(heading=msg.data)
+        if isfinite(msg.data):
+            self.update(heading=msg.data)
 
     def battery(self, msg):
         self.update(battery=msg.percentage,
@@ -109,11 +121,19 @@ class Vehicle(Node):
                     battery_capacity=msg.capacity if isfinite(msg.capacity) and msg.capacity > 0 else None)
 
     def home(self, msg):
-        self.update(home=Point(msg.geo.latitude, msg.geo.longitude))
+        if (isfinite(msg.geo.latitude) and isfinite(msg.geo.longitude) and
+                -90 <= msg.geo.latitude <= 90 and -180 <= msg.geo.longitude <= 180):
+            self.update(home=Point(msg.geo.latitude, msg.geo.longitude))
 
     def waypoints(self, msg):
-        self.update(mission=[from_waypoint(w) for w in msg.waypoints], sequence=msg.current_seq,
-                    mission_version=self.data['mission_version'] + 1)
+        with self.lock:
+            if self._closed:
+                return
+            self.data.update(mission=[from_waypoint(w) for w in msg.waypoints],
+                             sequence=msg.current_seq,
+                             mission_version=self.data['mission_version'] + 1)
+            snapshot = dict(self.data)
+        self.on_update(snapshot)
 
     def reached(self, msg):
         self.update(reached=msg.wp_seq)
@@ -122,28 +142,129 @@ class Vehicle(Node):
         if msg.severity <= StatusText.WARNING:
             self.update(message=msg.text, last_warning_time=time.monotonic())
 
+    def _client_for(self, service_type, name):
+        key = (service_type, name)
+        client = self._service_clients.get(key)
+        if client is None:
+            client = self.create_client(service_type, self.topic(name))
+            self._service_clients[key] = client
+        return client
+
+    def mission_version(self):
+        with self.lock:
+            return self.data['mission_version']
+
+    def mission_snapshot(self):
+        with self.lock:
+            return list(self.data.get('mission', [])), self.data['mission_version']
+
     def request(self, service_type, name, request, callback, timeout=20):
-        client = self.create_client(service_type, self.topic(name))
-        if not client.wait_for_service(timeout_sec=1):
-            callback(None, f'{name} is unavailable in {self.prefix}')
-            return
-        future = client.call_async(request)
         started = time.monotonic()
+        entry = {
+            'service_type': service_type,
+            'name': name,
+            'request': request,
+            'callback': callback,
+            'timeout': timeout,
+            'started': started,
+            'ready_deadline': started + 5.0,
+            'future': None,
+        }
+        with self.lock:
+            if self._closed:
+                callback(None, f'{name} cancelled (disconnected)')
+                return
+            self._pending_requests.append(entry)
 
-        def finish():
-            if future.done():
+    def _poll_requests(self):
+        with self.lock:
+            if self._closed or not self._pending_requests:
+                return
+            pending = list(self._pending_requests)
+        now = time.monotonic()
+        remaining = []
+        completed = []
+        for entry in pending:
+            name = entry['name']
+            future = entry['future']
+            if future is None:
                 try:
-                    callback(future.result(), None)
+                    client = self._client_for(entry['service_type'], name)
+                    if client.service_is_ready():
+                        entry['future'] = client.call_async(entry['request'])
+                        remaining.append(entry)
+                    elif now >= entry['ready_deadline']:
+                        completed.append((entry['callback'], None, f'{name} is unavailable in {self.prefix}'))
+                    else:
+                        remaining.append(entry)
                 except Exception as exc:
-                    callback(None, str(exc))
-                timer.cancel()
-            elif time.monotonic() - started > timeout:
-                callback(None, f'{name} timed out')
-                timer.cancel()
+                    completed.append((entry['callback'], None, str(exc)))
+            elif future.done():
+                try:
+                    completed.append((entry['callback'], future.result(), None))
+                except Exception as exc:
+                    completed.append((entry['callback'], None, str(exc)))
+            elif now - entry['started'] > entry['timeout']:
+                completed.append((entry['callback'], None, f'{name} timed out'))
+            else:
+                remaining.append(entry)
+        with self.lock:
+            # Keep any new requests added while polling.
+            newly_added = [e for e in self._pending_requests if e not in pending]
+            if self._closed:
+                for entry in remaining + newly_added:
+                    completed.append((entry['callback'], None, f"{entry['name']} cancelled (disconnected)"))
+                self._pending_requests.clear()
+            else:
+                self._pending_requests = remaining + newly_added
+        for cb, result, error in completed:
+            cb(result, error)
 
-        timer = self.create_timer(0.1, finish)
+    def cancel_requests(self, names=None):
+        """Cancel queued/in-flight service requests matching ``names`` (or all if ``None``)."""
+        cancelled = []
+        with self.lock:
+            self._request_epoch += 1
+            if names is None:
+                cancelled = list(self._pending_requests)
+                self._pending_requests.clear()
+            else:
+                keep = []
+                for entry in self._pending_requests:
+                    if entry['name'] in names:
+                        cancelled.append(entry)
+                    else:
+                        keep.append(entry)
+                self._pending_requests = keep
+        for entry in cancelled:
+            entry['callback'](None, f"{entry['name']} cancelled")
+
+    def begin_close(self):
+        with self.lock:
+            self._closed = True
+            pending = list(self._pending_requests)
+            self._pending_requests.clear()
+        for entry in pending:
+            entry['callback'](None, f"{entry['name']} cancelled (disconnected)")
+
+    def cleanup(self):
+        self.begin_close()
+        try:
+            self._request_timer.cancel()
+            self.destroy_timer(self._request_timer)
+        except Exception:
+            pass
+        with self.lock:
+            clients = list(self._service_clients.values())
+            self._service_clients.clear()
+        for client in clients:
+            try:
+                self.destroy_client(client)
+            except Exception:
+                pass
 
     def start_telemetry(self, callback):
+        epoch = self._request_epoch
         req = StreamRate.Request()
         req.stream_id = StreamRate.Request.STREAM_ALL
         req.message_rate = 4
@@ -152,6 +273,10 @@ class Vehicle(Node):
             if error:
                 callback(None, error)
                 return
+            with self.lock:
+                if self._closed or epoch != self._request_epoch:
+                    callback(None, 'start_telemetry cancelled')
+                    return
             interval = MessageInterval.Request()
             interval.message_id = 245
             interval.message_rate = 2.0
@@ -177,6 +302,17 @@ class Vehicle(Node):
         req.longitude = 0.0
         req.altitude = float(altitude)
         self.request(CommandTOL, 'cmd/takeoff', req, callback)
+
+    def goto(self, latitude, longitude, altitude, terrain=False):
+        """GUIDED position setpoint. Altitude is above Home (frame 6) or above terrain (frame 11)."""
+        msg = GlobalPositionTarget()
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.coordinate_frame = 11 if terrain else 6
+        msg.type_mask = 3576   # position only: ignore velocity, acceleration, yaw and yaw rate
+        msg.latitude = float(latitude)
+        msg.longitude = float(longitude)
+        msg.altitude = float(altitude)
+        self.setpoint_publisher.publish(msg)
 
     def pull(self, callback):
         self.request(WaypointPull, 'mission/pull', WaypointPull.Request(), callback)
@@ -215,6 +351,8 @@ class RosWorker:
         self.thread.start()
 
     def close(self):
+        self.node.begin_close()
         self.executor.shutdown(timeout_sec=2)
         self.thread.join(timeout=2)
+        self.node.cleanup()
         self.node.destroy_node()

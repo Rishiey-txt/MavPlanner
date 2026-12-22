@@ -35,6 +35,9 @@ class MissionTests(unittest.TestCase):
         points = generate_grid(boundary, 25, 2, 0)
         self.assertGreater(len(points), 4)
         self.assertTrue(all(13 <= p.lat <= 13.002 and 80 <= p.lon <= 80.002 for p in points))
+        north_home = Point(points[-1].lat + 0.001, points[-1].lon)
+        reversed_points = generate_grid(boundary, 25, 2, 0, home=north_home)
+        self.assertEqual(reversed_points, list(reversed(points)))
 
     def test_waypoint_roundtrip_and_mismatch(self):
         mission = build_mission([Point(13.0002, 80.0002)], 3, 3)

@@ -1,7 +1,7 @@
 <?xml version="1.0"?>
 <package format="3">
   <name>mavplanner</name>
-  <version>0.1.0</version>
+  <version>0.2.0</version>
   <description>Ubuntu survey planner and live ArduCopter monitor for ROS 2 MAVROS.</description>
   <maintainer email="mavplanner@users.noreply.github.com">MavPlanner Contributors</maintainer>
   <license>Apache-2.0</license>

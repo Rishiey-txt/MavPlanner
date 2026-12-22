@@ -4,7 +4,7 @@ import logging
 import time
 
 from PyQt5.QtCore import QPointF, Qt, QRectF, QTimer, QUrl, QStandardPaths, pyqtSlot
-from PyQt5.QtGui import QColor, QPainter, QPen, QBrush, QFont, QPixmap
+from PyQt5.QtGui import QColor, QPainter, QPen, QBrush, QFont, QPixmap, QPolygonF
 from PyQt5.QtWidgets import QWidget
 from PyQt5.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest, QNetworkDiskCache
 from pathlib import Path
@@ -26,6 +26,8 @@ class MapCanvas(QWidget):
         super().__init__(parent)
         self.setMinimumSize(500, 430)
         self.setMouseTracking(True)
+        self.setAttribute(Qt.WA_OpaquePaintEvent, True)
+        self._last_stale = True
         self.center = Point(13.05, 80.25)
         self.scale = 0.8
         self.points = []
@@ -36,6 +38,8 @@ class MapCanvas(QWidget):
         self.holes = []
         self.track = []
         self.position = None
+        self.fleet = []      # (name, Point, heading, colour) for added drones
+        self.targets = []    # (number, Point, status) for triggered locations
         self.home = None
         self.heading = 0
         self.last_fix = 0
@@ -89,8 +93,9 @@ class MapCanvas(QWidget):
                        self.height()/2 - (point.lat-self.center.lat)*111_320*self.scale)
 
     def geo(self, xy):
-        return Point(self.center.lat + (self.height()/2-xy.y())/(111_320*self.scale),
-                     self.center.lon + (xy.x()-self.width()/2)/(111_320*cos(radians(self.center.lat))*self.scale))
+        lat = self.center.lat + (self.height()/2-xy.y())/(111_320*self.scale)
+        lon = self.center.lon + (xy.x()-self.width()/2)/(111_320*cos(radians(self.center.lat))*self.scale)
+        return Point(max(-85.0, min(85.0, lat)), (lon + 180.0) % 360.0 - 180.0)
 
     def record_state(self):
         state = (list(self.points), list(self.boundary), [list(hole) for hole in self.holes])
@@ -142,7 +147,9 @@ class MapCanvas(QWidget):
             start, original = self.drag[1:]
             dx = (event.x()-start.x())/(111_320*cos(radians(original.lat))*self.scale)
             dy = (event.y()-start.y())/(111_320*self.scale)
-            self.center = Point(original.lat+dy, original.lon-dx)
+            lat = max(-85.0, min(85.0, original.lat + dy))
+            lon = (original.lon - dx + 180.0) % 360.0 - 180.0
+            self.center = Point(lat, lon)
             self.follow = False
         self.update()
 
@@ -164,18 +171,67 @@ class MapCanvas(QWidget):
             self.zoom_out()
 
     def set_vehicle(self, snapshot):
+        changed = False
         position = snapshot.get('position')
         if position and position != self.position:
             self.track.append(position)
             self.track = self.track[-3000:]
             self.position = position
+            changed = True
             if self.follow:
                 self.center = position
-        self.home = snapshot.get('home') or self.home
-        self.heading = snapshot.get('heading') or 0
+        home = snapshot.get('home') or self.home
+        if home != self.home:
+            self.home = home
+            changed = True
+        heading = snapshot.get('heading')
+        if heading is None:
+            heading = 0
+        if abs(heading - self.heading) >= 0.5:
+            self.heading = heading
+            changed = True
         self.last_fix = snapshot.get('last_fix') or 0
-        self.sequence = snapshot.get('sequence') or 0
+        stale = time.monotonic() - self.last_fix > 6
+        if stale != self._last_stale:
+            self._last_stale = stale
+            changed = True
+        sequence = snapshot.get('sequence') or 0
+        if sequence != self.sequence:
+            self.sequence = sequence
+            changed = True
+        if changed:
+            self.update()
+
+    def set_mission(self, points, sequences):
+        if points != self.mission_points or sequences != self.mission_point_sequences:
+            self.mission_points = points
+            self.mission_point_sequences = sequences
+            self.update()
+
+    def set_overlays(self, targets, fleet):
+        if targets != self.targets or fleet != self.fleet:
+            self.targets = targets
+            self.fleet = fleet
+            self.update()
+
+    def reset_vehicle(self):
+        self.position = None
+        self.home = None
+        self.heading = 0
+        self.last_fix = 0
+        self.sequence = 0
+        self._last_stale = True
+        self.track.clear()
+        self.mission_points = []
+        self.mission_point_sequences = []
         self.update()
+
+    def refresh_staleness(self):
+        stale = time.monotonic() - self.last_fix > 6
+        if stale != self._last_stale:
+            self._last_stale = stale
+            if self.position:
+                self.update()
 
     def retry_tiles(self, basemap):
         self.failed_tiles = {key for key in self.failed_tiles if key[0] != basemap}
@@ -185,7 +241,11 @@ class MapCanvas(QWidget):
 
     @pyqtSlot(QNetworkReply)
     def tile_finished(self, reply):
-        key, deadline = self.tile_requests.pop(reply)
+        entry = self.tile_requests.pop(reply, None)
+        if entry is None:
+            reply.deleteLater()
+            return
+        key, deadline = entry
         basemap = key[0]
         retry_timer = self.tile_retries[basemap]
         timed_out = not deadline.isActive()
@@ -301,12 +361,13 @@ class MapCanvas(QWidget):
             painter.drawText(18, self.height()-14, '© OpenStreetMap contributors')
 
         def polyline(points, color, width=2, closed=False):
+            if len(points) < 2:
+                return
             painter.setPen(QPen(QColor(color), width))
-            series = list(points)
-            if closed and len(series)>2:
+            series = [self.xy(pt) for pt in points]
+            if closed and len(series) > 2:
                 series.append(series[0])
-            for a, b in zip(series, series[1:]):
-                painter.drawLine(self.xy(a), self.xy(b))
+            painter.drawPolyline(QPolygonF(series))
 
         polyline(self.boundary, '#cf8550', 2, True)
         for hole in self.holes:
@@ -338,9 +399,26 @@ class MapCanvas(QWidget):
             painter.save()
             painter.translate(p)
             painter.rotate(self.heading)
-            stale = time.monotonic()-self.last_fix > 3
+            stale = time.monotonic()-self.last_fix > 6
             painter.setBrush(QColor('#8c949b' if stale else '#dc4e3e'))
             painter.setPen(QPen(QColor('white'), 2))
-            from PyQt5.QtGui import QPolygonF
             painter.drawPolygon(QPolygonF([QPointF(0,-17),QPointF(11,12),QPointF(0,7),QPointF(-11,12)]))
             painter.restore()
+        for number, point, status in self.targets:
+            p = self.xy(point)
+            painter.setPen(QPen(QColor('white'), 2))
+            painter.setBrush(QColor('#2d9b7e' if status == 'Reached' else '#f5a447' if status == 'Hovering' else '#c0392b'))
+            painter.drawEllipse(p, 12, 12)
+            painter.setPen(QColor('white'))
+            painter.drawText(QRectF(p.x()-12, p.y()-11, 24, 22), Qt.AlignCenter, str(number))
+        for name, point, heading, colour in self.fleet:
+            p = self.xy(point)
+            painter.save()
+            painter.translate(p)
+            painter.rotate(heading or 0)
+            painter.setBrush(QColor(colour))
+            painter.setPen(QPen(QColor('white'), 2))
+            painter.drawPolygon(QPolygonF([QPointF(0,-15),QPointF(10,11),QPointF(0,6),QPointF(-10,11)]))
+            painter.restore()
+            painter.setPen(QColor('#203848'))
+            painter.drawText(QPointF(p.x()+14, p.y()+4), name)
